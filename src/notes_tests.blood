@@ -1,0 +1,106 @@
+namespace notes
+
+fn draft(s: str) -> Document {
+    parse(move std.utf16.utf8_to_utf16(s), empty_doc(), span(0, 0))
+}
+
+fn expect_edit(s: str, selection: Span, action: Action, result: str, after: Span) {
+    let doc = draft(s)
+    let .Some(edit) = plan(doc, selection, action) else { assert false; return }
+    let text = source(doc.units, 0, edit.range.at)
+    text.push(edit.text)
+    text.push(source(doc.units, end(edit.range), doc.units.len()))
+    assert text == result
+    assert edit.selection == after
+}
+
+test "UTF-16 rows include CRLF and the trailing caret, but exclude the selection endpoint" {
+    let doc = draft("# 晴🌞\r\n- [X] 茶\n")
+    assert doc.rows.len() == 3
+    assert doc.rows[0].stop == 5 && doc.rows[0].next == 7
+    assert doc.rows[1].kind == .Task && doc.rows[1].body == 13
+    assert touched(doc.rows, span(3, 4)) == span(0, 1)
+    assert reveal(doc.rows, span(3, 5), true) == span(0, 2)
+    assert reveal(doc.rows, span(3, 5), false).len == 0
+    assert touched(doc.rows, span(15, 0)) == span(2, 1)
+    let .Some(edit) = box_edit(doc, 1, span(3, 2)) else { assert false; return }
+    assert edit.range == span(10, 1) && edit.text == " " && edit.selection == span(3, 2)
+}
+
+test "closing fences and shifted suffixes follow inserts and deletes" {
+    let before = draft("a\n- [ ] test\n~~~\n# end")
+    let after = parse(move std.utf16.utf8_to_utf16("~~~\na\n- [ ] test\n~~~\n# end"), before, span(0, 4))
+    assert after.rows[2].kind == .Code && after.rows[4].kind == .Heading
+    assert reveal(after.rows, span(5, 0), true) == span(0, 4)
+    assert plan(after, span(12, 0), .Return).is_none()
+    assert box_edit(after, 2, span(0, 0)).is_none()
+    let removed = parse(move std.utf16.utf8_to_utf16("a\n- [ ] test\n~~~\n# end"), after, span(0, 0))
+    assert removed.rows[1].kind == .Task && removed.rows[3].kind == .Code
+    let shifted = parse(move std.utf16.utf8_to_utf16("🌞\n- [ ] test\n~~~\n# end"), removed, span(0, 2))
+    assert shifted.rows[1].body == 9
+}
+
+test "inline ranges keep code opaque and a balanced URL intact" {
+    let u = std.utf16.utf8_to_utf16("🌿 **叶** `*raw*` [图](https://example.org/(a)) ~~旧~~")
+    let runs = scan(u, 0, u.len())
+    assert runs.len() == 4
+    assert runs[0].left == 5 && runs[0].right == 6 && runs[0].style == .Bold
+    assert runs[1].style == .Mono && runs[2].style == .Link && runs[3].style == .Strike
+    assert source(u, runs[2].right + 2, runs[2].stop - 1) == "https://example.org/(a)"
+}
+
+test "continuation, nested list exit and ordered siblings" {
+    expect_edit("7. a\n8. b", span(4, 0), .Return, "7. a\n8. \n9. b", span(8, 0))
+    expect_edit("* [x] ✅", span(7, 0), .Return, "* [x] ✅\n* [ ] ", span(14, 0))
+    expect_edit("    - ", span(6, 0), .Return, "- ", span(2, 0))
+    expect_edit("- ", span(2, 0), .Return, "", span(0, 0))
+    expect_edit("> 一", span(3, 0), .Return, "> 一\n> ", span(6, 0))
+    expect_edit("[]你好", span(2, 0), .Space, "- [ ] 你好", span(6, 0))
+    assert plan(draft("a[]"), span(3, 0), .Space).is_none()
+    assert plan(draft("a"), span(1, 0), .Tab).is_none()
+}
+
+test "block edits remap both ends and preserve the following paragraph" {
+    expect_edit("- a\n- b\nc", span(2, 5), .Tab, "    - a\n    - b\nc", span(6, 9))
+    expect_edit("    - a\n    - b\nc", span(6, 9), .Backtab, "- a\n- b\nc", span(2, 5))
+    expect_edit("a\nb", span(0, 3), .Ordered, "1. a\n2. b", span(3, 6))
+    expect_edit("ab", span(1, 0), .Fence, "```\nab\n```", span(5, 0))
+    expect_edit("```\nab\n```", span(5, 0), .Fence, "ab", span(1, 0))
+    expect_edit("### 今日", span(4, 2), .Plain, "今日", span(0, 2))
+}
+
+test "inline toggles preserve selections and place the caret in link placeholders" {
+    expect_edit("你好🌞", span(0, 4), .Bold, "**你好🌞**", span(2, 4))
+    expect_edit("**你好🌞**", span(2, 4), .Bold, "你好🌞", span(0, 4))
+    expect_edit("Hello", span(2, 0), .Italic, "_Hello_", span(3, 0))
+    expect_edit("", span(0, 0), .Mono, "``", span(1, 0))
+    expect_edit("海🌊", span(0, 3), .Link, "[海🌊](url)", span(6, 3))
+    assert plan(draft("a\nb"), span(0, 3), .Bold).is_none()
+}
+
+test "italic inside a word and padded code survive a toggle round trip" {
+    expect_edit("今天晴朗", span(1, 2), .Italic, "今*天晴*朗", span(2, 2))
+    expect_edit("今*天晴*朗", span(2, 2), .Italic, "今天晴朗", span(1, 2))
+    let u = std.utf16.utf8_to_utf16("foo_bar_baz")
+    assert scan(u, 0, u.len()).is_empty()
+    expect_edit("a`b", span(0, 3), .Mono, "`` a`b ``", span(3, 3))
+    expect_edit("`` a`b ``", span(3, 3), .Mono, "a`b", span(0, 3))
+}
+
+test "toggling a blank link twice removes only the placeholder and restores the caret" {
+    expect_edit("", span(0, 0), .Link, "[](url)", span(1, 0))
+    expect_edit("[](url)", span(1, 0), .Link, "", span(0, 0))
+    expect_edit("🌊 [](url) 海", span(4, 0), .Link, "🌊  海", span(3, 0))
+    expect_edit("[](https://example.org)", span(3, 19), .Link, "https://example.org", span(0, 19))
+}
+
+test "a selected URL remains visible and survives unlinking even with a blank label" {
+    let url = "https://example.org"
+    let link = "[$url]($url)"
+    expect_edit(url, span(0, 19), .Link, link, span(1, 19))
+    expect_edit(link, span(1, 19), .Link, url, span(0, 19))
+    expect_edit("[]($url)", span(1, 0), .Link, url, span(0, 0))
+    let doc = draft("[]($url)")
+    let links = scan(doc.units, 0, doc.units.len())
+    assert links.len() == 1 && inline_content(links[0]) == span(3, 19)
+}

@@ -1,0 +1,158 @@
+namespace notes
+
+// TextKit 1 supplies the actual wrapped line fragments. Decorations
+// are drawn in view coordinates and never become part of the string.
+extern service Layout {
+    @objc("saveGraphicsState") fn save(cls: Obj)
+    @objc("restoreGraphicsState") fn restore(cls: Obj)
+    @objc("layoutManager") fn layout(view: Obj) -> Obj
+    @objc("textContainerOrigin") fn origin(view: Obj) -> Pair
+    @objc("containerSize") fn size(container: Obj) -> Pair
+    @objc("glyphIndexForCharacterAtIndex:") fn glyph(manager: Obj, offset: u64) -> u64
+    @objc("lineFragmentRectForGlyphAtIndex:effectiveRange:")
+    fn fragment(manager: Obj, glyph: u64, effective: u64) -> Rect
+    @objc("glyphRangeForBoundingRect:inTextContainer:")
+    fn glyphs(manager: Obj, move bounds: Rect, container: Obj) -> Span
+    @objc("characterRangeForGlyphRange:actualGlyphRange:")
+    fn range(manager: Obj, move glyphs: Span, actual: u64) -> Span
+    @objc("locationInWindow") fn location(event: Obj) -> Pair
+    @objc("convertPoint:fromView:") fn convert(view: Obj, move point: Pair, other: u64) -> Pair
+    @objc("characterIndexForInsertionAtPoint:") fn index(view: Obj, move point: Pair) -> u64
+    @objc("bezierPathWithRoundedRect:xRadius:yRadius:")
+    fn rounded(cls: Obj, move rect: Rect, x: f64, y: f64) -> Obj
+    @objc("bezierPath") fn path(cls: Obj) -> Obj
+    @objc("setLineWidth:") fn width(path: Obj, w: f64)
+    @objc("setLineCapStyle:") fn cap(path: Obj, style: i64)
+    @objc("moveToPoint:") fn start(path: Obj, move point: Pair)
+    @objc("lineToPoint:") fn line(path: Obj, move point: Pair)
+    @objc("stroke") fn stroke(path: Obj)
+    @objc("fill") fn fill(path: Obj)
+    @objc("setFill") fn brush(color: Obj)
+    @objc("setStroke") fn pen(color: Obj)
+    @objc("whiteColor") fn white(cls: Obj) -> Obj
+    @objc_super("drawRect:") fn draw(view: Obj, cls: Obj, move dirty: Rect)
+    @objc_super("mouseDown:") fn mouse(view: Obj, cls: Obj, event: Obj)
+    @c_symbol("bn_draw") fn draw_cb() -> std.ffi.CFn<fn(Obj, u64, move Rect) -> ()>
+    @c_symbol("bn_mouse") fn mouse_cb() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+}
+
+fn path_class() -> Obj needs { NS } { NS.lookup(c"NSBezierPath") }
+fn fill_rect(tone: Obj, x: f64, y: f64, w: f64, h: f64, radius: f64) needs { NS, Layout } {
+    Layout.brush(tone)
+    Layout.fill(Layout.rounded(path_class(), Rect { x, y, w, h }, radius, radius))
+}
+
+fn fragment(view: Obj, offset: u64) -> Rect needs { Layout } {
+    let manager = Layout.layout(view)
+    let r = Layout.fragment(manager, Layout.glyph(manager, offset), 0)
+    let origin = Layout.origin(view)
+    Rect { x: origin.x, y: origin.y + r.y, w: r.w, h: r.h }
+}
+
+fn checkbox(r: Row, first: Rect) -> Rect {
+    Rect { x: first.x + list_left(r) + 1.0, y: first.y + (first.h - 15.0) / 2.0, w: 15.0, h: 15.0 }
+}
+
+fn draw_box(box: Rect, checked: bool) needs { NS, Layout, StyleKit } {
+    let path = Layout.rounded(path_class(), box, 4.0, 4.0)
+    if checked {
+        Layout.brush(StyleKit.accent(color()))
+        Layout.fill(path)
+        let tick = Layout.path(path_class())
+        Layout.pen(Layout.white(color()))
+        Layout.width(tick, 1.8)
+        Layout.cap(tick, 1)
+        Layout.start(tick, pair(box.x + 3.8, box.y + 7.7))
+        Layout.line(tick, pair(box.x + 6.4, box.y + 10.4))
+        Layout.line(tick, pair(box.x + 11.4, box.y + 4.8))
+        Layout.stroke(tick)
+    } else {
+        Layout.pen(StyleKit.muted(color()))
+        Layout.width(path, 1.3)
+        Layout.stroke(path)
+    }
+}
+
+fn decorate(view: Obj, doc: Document, dirty: Rect) needs { NS, Layout, Win, StyleKit } {
+    if doc.units.is_empty() { return }
+    let origin = Layout.origin(view)
+    let bounds = Rect { x: dirty.x - origin.x, y: dirty.y - origin.y, w: dirty.w, h: dirty.h }
+    let layout = Layout.layout(view)
+    let container = Win.container(view)
+    let width = Layout.size(container).x
+    let glyphs = Layout.glyphs(layout, bounds, container)
+    let lines = touched(doc.rows, Layout.range(layout, glyphs, 0))
+    for i in lines.at..end(lines) {
+        let r = doc.rows[i]
+        let kind = r.kind
+        if r.start == r.next || (r.raw && !fenced(kind)) { continue }
+        if kind != .Rule && kind != .Bullet && kind != .Task && kind != .Quote && !fenced(kind) { continue }
+        let first = fragment(view, if r.body < r.stop { r.body } else { r.start })
+        let mid = first.y + first.h / 2.0
+        if kind == .Task {
+            draw_box(checkbox(r, first), doc.units[r.marker + 3] != 32)
+        } else if kind == .Bullet {
+            fill_rect(StyleKit.muted(color()), first.x + list_left(r) + 5.0, mid - 2.5, 5.0, 5.0, 2.5)
+        } else if kind == .Rule {
+            fill_rect(StyleKit.divider(color()), first.x, mid, width, 1.0, 0.0)
+        } else {
+            let last = fragment(view, r.next - 1)
+            let height = last.y + last.h - first.y
+            if kind == .Quote {
+                fill_rect(StyleKit.divider(color()), first.x, first.y, 3.0, height, 1.5)
+            } else {
+                fill_rect(StyleKit.alpha(StyleKit.ink(color()), 0.055), first.x, first.y, width, height, 0.0)
+            }
+        }
+    }
+}
+
+@c_fn("bn_draw")
+pub fn draw(view: Obj, cmd: u64, move dirty: Rect) {
+    provide { NS, Layout, Win, StyleKit, Bar } {
+        let handle = number(view, c"bnModel")
+        if handle != 0 && number(view, c"bnPending") == 0 {
+            if std.hot.try_box_take<Document>(handle) is .Some(doc) {
+                let context = NS.lookup(c"NSGraphicsContext")
+                Layout.save(context)
+                decorate(view, doc, dirty)
+                Layout.restore(context)
+                std.hot.box_put(handle, move doc)
+            }
+        }
+        Layout.draw(view, NS.lookup(c"BNEditor"), dirty)
+        placeholder(view)
+    }
+}
+
+fn hit(view: Obj, doc: Document, p: Pair) -> Option<Plan> needs { Layout, Text } {
+    let index = line_at(doc.rows, Layout.index(view, p))
+    let row = doc.rows[index]
+    if row.kind != .Task || row.raw { return .None }
+    let box = checkbox(row, fragment(view, if row.body < row.stop { row.body } else { row.start }))
+    if p.x < box.x - 3.0 || p.x > box.x + box.w + 3.0 ||
+        p.y < box.y - 3.0 || p.y > box.y + box.h + 3.0 { return .None }
+    box_edit(doc, index, Text.selection(view))
+}
+
+@c_fn("bn_mouse")
+pub fn mouse_down(view: Obj, cmd: u64, event: Obj) {
+    provide { NS, Layout, Text, Keys, StyleKit } {
+        let handle = number(view, c"bnModel")
+        if handle != 0 && !NS.marked(view) {
+            if std.hot.try_box_take<Document>(handle) is .Some(doc) {
+                sync(view, mut doc)
+                let edit = hit(view, doc, Layout.convert(view, Layout.location(event), 0))
+                std.hot.box_put(handle, move doc)
+                if move edit is .Some(change) {
+                    let _ = apply_edit(view, change, false)
+                    return
+                }
+            }
+        }
+        set_number(view, c"bnDragging", 1)
+        Layout.mouse(view, NS.lookup(c"BNEditor"), event)
+        set_number(view, c"bnDragging", 0)
+        render(view)
+    }
+}

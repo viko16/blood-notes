@@ -1,0 +1,72 @@
+namespace notes
+
+extern service Bar {
+    @objc("labelWithString:") fn label(cls: Obj, s: Obj) -> Obj
+    @objc("setTextColor:") fn ink(label: Obj, color: Obj)
+    @objc("setAlignment:") fn align(label: Obj, mode: i64)
+    @objc("setFrame:") fn frame(view: Obj, move rect: Rect)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:")
+    fn symbol(cls: Obj, name: Obj, label: Obj) -> Obj
+    @objc("buttonWithImage:target:action:") fn button(cls: Obj, image: Obj, target: Obj, action: u64) -> Obj
+    @objc("setTag:") fn id(button: Obj, n: i64)
+    @objc("tag") fn tag(button: Obj) -> i64
+    @objc("setBordered:") fn border(button: Obj, b: bool)
+    @objc("setContentTintColor:") fn tint(button: Obj, color: Obj)
+    @objc("setRefusesFirstResponder:") fn refuses(button: Obj, b: bool)
+    @objc("setToolTip:") fn tip(button: Obj, text: Obj)
+    @objc("setAutomaticallyAdjustsContentInsets:") fn automatic(scroll: Obj, b: bool)
+    @objc("drawAtPoint:withAttributes:") fn draw(s: Obj, move origin: Pair, attrs: Obj)
+    @objc("setNeedsDisplay:") fn repaint(view: Obj, b: bool)
+    @c_symbol("bn_format") fn format_cb() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+}
+
+fn controls(owner: Obj, bg: Obj, view: Obj, frame: Rect) needs { NS, Win, Bar, StyleKit } {
+    let title = Bar.label(NS.lookup(c"NSTextField"), ns("随手记"))
+    Bar.frame(title, Rect { x: 83.0, y: frame.h - 26.0, w: 90.0, h: 19.0 })
+    Win.font(title, StyleKit.system(font_class(), 13.0, 0.35))
+    Bar.ink(title, StyleKit.alpha(StyleKit.ink(color()), 0.74))
+    Win.resize(title, 8)
+    Win.add(bg, title)
+
+    let icons = ["bold", "italic", "chevron.left.forwardslash.chevron.right", "link"]
+    let labels = ["粗体  ⌘B", "斜体  ⌘I", "行内代码  ⌘E", "链接  ⌘K"]
+    for i in 0..4 {
+        let label = ns(labels[i])
+        let icon = Bar.symbol(NS.lookup(c"NSImage"), ns(icons[i]), label)
+        let button = Bar.button(NS.lookup(c"NSButton"), icon, owner, NS.sel(c"bnFormat:"))
+        Bar.id(button, i.to_i64())
+        Bar.border(button, false)
+        Bar.refuses(button, true)
+        Bar.tint(button, StyleKit.muted(color()))
+        Bar.tip(button, label)
+        Bar.frame(button, Rect { x: 12.0 + i.to_f64() * 32.0, y: 7.0, w: 30.0, h: 28.0 })
+        Win.add(bg, button)
+    }
+    let status = Bar.label(NS.lookup(c"NSTextField"), ns("自动保存"))
+    keep(view, c"bnStatus", status)
+    Win.font(status, Win.system(font_class(), 11.0))
+    Bar.ink(status, StyleKit.muted(color()))
+    Bar.align(status, 2)
+    Bar.frame(status, Rect { x: frame.w - 116.0, y: 12.0, w: 98.0, h: 17.0 })
+    Win.resize(status, 1)
+    Win.add(bg, status)
+}
+
+@c_fn("bn_format")
+pub fn format_clicked(owner: Obj, cmd: u64, button: Obj) {
+    provide { NS, Win, Keys, Bar, Text } {
+        let view = editor()
+        if NS.marked(view) { return }
+        let _ = Win.focus(panel(), view)
+        let actions: [Action; 4] = [.Bold, .Italic, .Mono, .Link]
+        let _ = perform(view, actions[Bar.tag(button).to_u64()])
+    }
+}
+
+fn placeholder(view: Obj) needs { NS, Bar, StyleKit, Layout } {
+    if NS.length(NS.string(view)) == 0 {
+        let hint = attributes(StyleKit.system(font_class(), 15.0, 0.0), StyleKit.muted(color()), paragraph(0.0, 0.0, 0.0))
+        let origin = Layout.origin(view)
+        Bar.draw(ns("写点什么…"), pair(origin.x, origin.y - 2.0), hint)
+    }
+}

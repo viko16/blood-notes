@@ -1,0 +1,80 @@
+namespace notes
+
+// Non-null Objective-C receivers. Nullable results cross the ABI as a
+// machine word and are checked before constructing a receiver.
+@repr(transparent) @derive(Copy)
+struct Obj { priv raw: u64 }
+
+@repr(C) @derive(Copy, Eq)
+struct Span { at: u64, len: u64 }
+@repr(C) @derive(Copy)
+struct Pair { x: f64, y: f64 }
+@repr(C) @derive(Copy)
+struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+fn span(at: u64, len: u64) -> Span { Span { at, len } }
+fn end(r: Span) -> u64 { r.at + r.len }
+fn pair(x: f64, y: f64) -> Pair { Pair { x, y } }
+
+extern service NS {
+    fn subclass(base: Obj, name: std.ffi.CStr, extra: u64) -> Obj = "objc_allocateClassPair"
+    fn register(cls: Obj) = "objc_registerClassPair"
+    fn method(cls: Obj, sel: u64, imp: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn lookup(name: std.ffi.CStr) -> Obj = "objc_getClass"
+    fn attach(obj: Obj, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject"
+    fn read(obj: Obj, key: u64) -> u64 = "objc_getAssociatedObject"
+
+    @objc_class("NSApplication") fn application() -> Obj
+    @objc("sharedApplication") fn shared(cls: Obj) -> Obj
+    @objc("new") fn create(cls: Obj) -> Obj
+    @objc("alloc") fn alloc(cls: Obj) -> Obj
+    @objc("release") fn release(obj: Obj)
+    @objc("autorelease") fn auto(obj: Obj) -> Obj
+    @objc("setDelegate:") fn delegate(obj: Obj, d: Obj)
+    @objc("delegate") fn owner(obj: Obj) -> Obj
+    @objc("run") fn run(app: Obj)
+    @objc("finishLaunching") fn finish_launch(app: Obj)
+    @objc("setActivationPolicy:") fn policy(app: Obj, p: i64) -> bool
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, yes: bool)
+    @objc("terminate:") fn terminate(app: Obj, sender: u64)
+    @objc("stringWithCharacters:length:") fn chars(cls: Obj, @ptr units: [u16], count: u64) -> Obj
+    @objc("length") fn length(s: Obj) -> u64
+    @objc("isEqualToString:") fn equals(s: Obj, other: Obj) -> bool
+    @objc("string") fn string(view: Obj) -> Obj
+    @objc("setString:") fn set_string(view: Obj, s: Obj)
+    @objc("hasMarkedText") fn marked(view: Obj) -> bool
+    @objc("unmarkText") fn unmark(view: Obj)
+    @objc("numberWithUnsignedLongLong:") fn number(cls: Obj, value: u64) -> Obj
+    @objc("unsignedLongLongValue") fn value(obj: Obj) -> u64
+}
+
+fn obj(raw: u64) -> Obj {
+    assert raw != 0
+    Obj { raw }
+}
+fn app() -> Obj needs { NS } { NS.shared(NS.application()) }
+fn create(name: std.ffi.CStr) -> Obj needs { NS } { NS.create(NS.lookup(name)) }
+fn ns(s: str) -> Obj needs { NS } {
+    let units = std.utf16.utf8_to_utf16(s)
+    NS.chars(NS.lookup(c"NSString"), units, units.len())
+}
+fn bind(cls: Obj, name: std.ffi.CStr, address: u64, types: std.ffi.CStr) needs { NS } {
+    let added = NS.method(cls, NS.sel(name), address, types)
+    assert added
+}
+fn keep(owner: Obj, key: std.ffi.CStr, value: Obj) needs { NS } {
+    NS.attach(owner, NS.sel(key), value.raw, 1)
+}
+fn get(owner: Obj, key: std.ffi.CStr) -> Obj needs { NS } {
+    obj(NS.read(owner, NS.sel(key)))
+}
+fn set_number(owner: Obj, key: std.ffi.CStr, n: u64) needs { NS } {
+    keep(owner, key, NS.number(NS.lookup(c"NSNumber"), n))
+}
+fn number(owner: Obj, key: std.ffi.CStr) -> u64 needs { NS } {
+    let raw = NS.read(owner, NS.sel(key))
+    if raw == 0 { 0 } else { NS.value(obj(raw)) }
+}
+fn editor() -> Obj needs { NS } { get(NS.owner(app()), c"bnEditor") }
+fn panel() -> Obj needs { NS } { get(NS.owner(app()), c"bnPanel") }

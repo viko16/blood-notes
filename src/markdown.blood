@@ -1,0 +1,193 @@
+namespace notes
+
+// Every offset, including edit plans and hit tests, is a UTF-16 offset.
+// [start, stop) excludes the terminator, [start, next) includes it.
+@derive(Copy, Eq)
+enum Block { Text, Blank, Heading, Bullet, Ordered, Task, Quote, Rule, Open, Code, Close }
+
+@derive(Copy, Eq)
+struct Fence { mark: u16, count: u64 }
+
+@derive(Copy)
+struct Row {
+    start: u64, stop: u64, next: u64
+    marker: u64, body: u64
+    fence: Fence, kind: Block, level: u8
+    raw: bool, dirty: bool
+}
+
+struct Document { units: Vec<u16>, rows: Vec<Row> }
+
+fn blank(c: u16) -> bool { c == 32 || c == 9 }
+fn newline(c: u16) -> bool {
+    c == 10 || c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+fn digit(c: u16) -> bool { c >= 48 && c <= 57 }
+fn listed(k: Block) -> bool { k == .Bullet || k == .Ordered || k == .Task }
+fn fenced(k: Block) -> bool { k == .Open || k == .Code || k == .Close }
+fn spaces(u: [u16], from_at: u64, limit: u64) -> u64 {
+    let i = from_at
+    while i < limit && blank(u[i]) { i += 1 }
+    i
+}
+fn run_end(u: [u16], i: u64, limit: u64) -> u64 {
+    let j = i + 1
+    while j < limit && u[j] == u[i] { j += 1 }
+    j
+}
+fn no_fence() -> Fence { Fence { mark: 0, count: 0 } }
+fn classify(u: [u16], start: u64, entering: Fence) -> Row {
+    let stop = start
+    while stop < u.len() && !newline(u[stop]) { stop += 1 }
+    let next = stop
+    if next < u.len() {
+        next += 1
+        if u[stop] == 13 && next < u.len() && u[next] == 10 { next += 1 }
+    }
+    let m = spaces(u, start, stop)
+    let row = Row {
+        start, stop, next, marker: m, body: start, kind: .Text,
+        level: 0, fence: entering, raw: false, dirty: true
+    }
+    let columns: u64 = 0
+    for j in start..m { columns += if u[j] == 9 { 4 } else { 1 } }
+    if entering.count > 0 {
+        row.kind = .Code
+        if columns <= 3 && m < stop && u[m] == entering.mark {
+            let after = run_end(u, m, stop)
+            if after - m >= entering.count && spaces(u, after, stop) == stop {
+                row.kind = .Close
+                row.fence = no_fence()
+                row.body = stop
+            }
+        }
+        return row
+    }
+    if m == stop { row.kind = .Blank; return row }
+    let c = u[m]
+    if columns <= 3 {
+        let after = run_end(u, m, stop)
+        if (c == 96 || c == 126) && after - m >= 3 {
+            let valid = true
+            if c == 96 {
+                for j in after..stop { if u[j] == 96 { valid = false; break } }
+            }
+            if valid {
+                row.fence = Fence { mark: c, count: after - m }
+                row.kind = .Open
+                row.body = stop
+                return row
+            }
+        }
+        if c == 45 || c == 42 || c == 95 {
+            let marks: u64 = 0
+            for j in m..stop {
+                if u[j] == c { marks += 1 }
+                else if !blank(u[j]) { marks = 0; break }
+            }
+            if marks >= 3 { row.kind = .Rule; row.body = stop; return row }
+        }
+        if c == 35 && after - m <= 6 && (after == stop || blank(u[after])) {
+            row.kind = .Heading
+            row.level = (after - m).to_u8()
+            row.body = std.num.min(after + 1, stop)
+            return row
+        }
+        if c == 62 {
+            row.kind = .Quote
+            row.body = m
+            while row.body < stop && u[row.body] == 62 {
+                row.body += 1
+                if row.body < stop && blank(u[row.body]) { row.body += 1 }
+            }
+            return row
+        }
+    }
+    if (c == 45 || c == 42 || c == 43) && m + 1 < stop && blank(u[m + 1]) {
+        row.kind = .Bullet
+        row.body = m + 2
+        if m + 5 <= stop && u[m + 2] == 91 && u[m + 4] == 93 &&
+            (u[m + 3] == 32 || u[m + 3] == 88 || u[m + 3] == 120) &&
+            (m + 5 == stop || blank(u[m + 5])) {
+            row.kind = .Task
+            row.body = std.num.min(stop, m + 6)
+        }
+    } else if digit(c) {
+        let j = m
+        while j < stop && digit(u[j]) { j += 1 }
+        if j - m <= 9 && j + 1 < stop && (u[j] == 46 || u[j] == 41) && blank(u[j + 1]) {
+            row.kind = .Ordered
+            row.body = j + 2
+        }
+    }
+    if listed(row.kind) { row.level = std.num.min(6u64, (columns + 3) / 4).to_u8() }
+    row
+}
+
+fn line_at(rows: [Row], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].start <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+fn touched(rows: [Row], selection: Span) -> Span {
+    let first = line_at(rows, selection.at)
+    let last = if selection.len == 0 { first } else { line_at(rows, end(selection) - 1) }
+    span(first, last + 1 - first)
+}
+
+// Start one line early (edits can join a CR and LF). Reuse the suffix
+// once its boundary and entering fence match. Raw flags move with rows.
+fn parse(move units: Vec<u16>, old: Document, changed: Span) -> Document {
+    let rows = Vec.with_capacity<Row>(old.rows.len())
+    let start: u64 = 0
+    let fence = no_fence()
+    if old.rows.len() > 0 {
+        let first = line_at(old.rows, changed.at)
+        for j in 0..first {
+            if j + 1 == first { break }
+            rows.push(old.rows[j])
+            start = old.rows[j].next
+            fence = old.rows[j].fence
+        }
+    }
+    while true {
+        if start > end(changed) && old.rows.len() > 0 && units.len() - start <= old.units.len() {
+            let previous = old.units.len() - (units.len() - start)
+            let index = line_at(old.rows, previous)
+            if index > 0 && old.rows[index].start == previous && old.rows[index - 1].fence == fence {
+                for j in index..old.rows.len() {
+                    let r = old.rows[j]
+                    r.start = start + (r.start - previous)
+                    r.stop = start + (r.stop - previous)
+                    r.next = start + (r.next - previous)
+                    r.body = start + (r.body - previous)
+                    r.marker = start + (r.marker - previous)
+                    rows.push(r)
+                }
+                break
+            }
+        }
+        let row = classify(units, start, fence)
+        rows.push(row)
+        if row.next == row.stop { break }
+        start = row.next
+        fence = row.fence
+    }
+    Document { units: move units, rows: move rows }
+}
+
+fn empty_doc() -> Document { Document { units: [], rows: [] } }
+
+fn reveal(rows: [Row], selection: Span, focused: bool) -> Span {
+    if !focused { return span(0, 0) }
+    let range = touched(rows, selection)
+    let first = range.at
+    let last = end(range) - 1
+    while first > 0 && (rows[first].kind == .Code || rows[first].kind == .Close) { first -= 1 }
+    while last + 1 < rows.len() && rows[last].fence.count > 0 { last += 1 }
+    span(first, last + 1 - first)
+}

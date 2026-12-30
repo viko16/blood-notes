@@ -1,0 +1,158 @@
+namespace notes
+
+@derive(Copy, Eq)
+enum Style { Bold, Italic, Both, Strike, Mono, Link, URL }
+
+@derive(Copy)
+struct Inline { style: Style, start: u64, left: u64, right: u64, stop: u64 }
+
+// A link whose label is still empty shows its destination. The edit
+// command must unwrap to exactly the same content the reader sees.
+fn inline_content(part: Inline) -> Span {
+    if part.style == .Link && part.left == part.right && part.right + 3 < part.stop {
+        return span(part.right + 2, part.stop - part.right - 3)
+    }
+    span(part.left, part.right - part.left)
+}
+
+fn source(u: [u16], a: u64, b: u64) -> str {
+    std.utf16.utf16_to_utf8_lossy(u[a..b])
+}
+fn char_word(c: u16) -> bool {
+    digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 0x3400 && c <= 0x9fff)
+}
+fn code_end(u: [u16], pos: u64, count: u64, limit: u64) -> u64 {
+    let j = pos
+    while j < limit {
+        if u[j] == 96 {
+            let next = run_end(u, j, limit)
+            if next - j == count { return j }
+            j = next
+        } else { j += 1 }
+    }
+    limit
+}
+
+fn link_at(u: [u16], start: u64, limit: u64) -> Option<Inline> {
+    let j = start + 1
+    let depth: u64 = 0
+    let label = limit
+    while j < limit {
+        let c = u[j]
+        if c == 92 { j += 2; continue }
+        if label == limit {
+            if c == 91 { depth += 1 }
+            if c == 93 {
+                if depth == 0 {
+                    if j + 1 == limit || u[j + 1] != 40 { return .None }
+                    label = j
+                    j += 1
+                } else { depth -= 1 }
+            }
+        } else {
+            if blank(c) { return .None }
+            if c == 40 { depth += 1 }
+            if c == 41 {
+                if depth == 0 {
+                    return .Some(Inline { style: .Link, start, left: start + 1, right: label, stop: j + 1 })
+                }
+                depth -= 1
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+fn web_end(u: [u16], start: u64, limit: u64) -> u64 {
+    if start + 7 >= limit || (u[start] | 32) != 104 || (u[start + 1] | 32) != 116 ||
+        (u[start + 2] | 32) != 116 || (u[start + 3] | 32) != 112 { return start }
+    let sep = if (u[start + 4] | 32) == 115 { start + 5 } else { start + 4 }
+    if u[sep] != 58 || u[sep + 1] != 47 || u[sep + 2] != 47 { return start }
+    let j = sep + 3
+    let depth: u64 = 0
+    while j < limit && !blank(u[j]) && u[j] != 62 {
+        if u[j] == 40 { depth += 1 }
+        if u[j] == 41 {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        j += 1
+    }
+    while j > sep + 3 {
+        let c = u[j - 1]
+        if c != 46 && c != 44 && c != 59 && c != 33 && c != 63 && c != 42 && c != 126 { break }
+        j -= 1
+    }
+    if j > sep + 3 { j } else { start }
+}
+
+@derive(Copy)
+struct Delimiter { mark: u16, at: u64, width: u64 }
+
+// Code and destinations are opaque. Pair emphasis with the nearest
+// matching opener and discard intervening, crossing delimiters.
+fn scan(u: [u16], start: u64, limit: u64) -> Vec<Inline> {
+    let spans = Vec.new<Inline>()
+    let stack = Vec.new<Delimiter>()
+    let i = start
+    while i < limit {
+        let c = u[i]
+        if c == 92 { i += 2; continue }
+        if c == 96 {
+            let left = run_end(u, i, limit)
+            let width = left - i
+            let right = code_end(u, left, width, limit)
+            if right < limit {
+                // Spaces separating a literal backtick from its delimiter
+                // belong to the wrapper, outside the original selection.
+                let padded = width > 1 && right > left + 2 && u[left] == 32 &&
+                    u[right - 1] == 32 && spaces(u, left, right) != right
+                let pad = if padded { 1u64 } else { 0u64 }
+                spans.push(Inline { style: .Mono, start: i, left: left + pad, right: right - pad, stop: right + width })
+                i = right + width
+            } else { i = left }
+            continue
+        }
+        if c == 91 {
+            if link_at(u, i, limit) is .Some(link) {
+                if i == start || u[i - 1] != 33 { spans.push(link) }
+                i = link.stop
+                continue
+            }
+        }
+        if (c | 32) == 104 && (i == start || !char_word(u[i - 1])) {
+            let stop = web_end(u, i, limit)
+            if stop > i {
+                spans.push(Inline { style: .URL, start: i, left: i, right: stop, stop })
+                i = stop
+                continue
+            }
+        }
+        if c != 42 && c != 95 && c != 126 { i += 1; continue }
+        let after = run_end(u, i, limit)
+        let width = after - i
+        if (c == 126 && width != 2) || width > 3 { i = after; continue }
+        let can_open = after < limit && !blank(u[after]) && (c != 95 || i == start || !char_word(u[i - 1]))
+        let can_close = i > start && !blank(u[i - 1]) && (c != 95 || after == limit || !char_word(u[after]))
+        if can_close {
+            let n = stack.len()
+            while n > 0 {
+                let open = stack[n - 1]
+                if open.mark == c && open.width == width {
+                    let style: Style = if c == 126 { .Strike } else if width == 1 { .Italic }
+                        else if width == 2 { .Bold } else { .Both }
+                    spans.push(Inline { style, start: open.at, left: open.at + width, right: i, stop: after })
+                    while stack.len() >= n { let _ = stack.pop() ?? open }
+                    break
+                }
+                n -= 1
+            }
+            if n > 0 { i = after; continue }
+        }
+        if can_open { stack.push(Delimiter { mark: c, at: i, width }) }
+        i = after
+    }
+    spans
+}

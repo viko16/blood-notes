@@ -1,0 +1,108 @@
+namespace notes
+
+extern service Disk {
+    @objc("mainBundle") fn bundle(cls: Obj) -> Obj
+    @objc("bundleIdentifier") fn identifier(bundle: Obj) -> Obj
+    @objc("defaultManager") fn manager(cls: Obj) -> Obj
+    @objc("URLsForDirectory:inDomains:") fn directories(fm: Obj, directory: u64, domains: u64) -> Obj
+    @objc("firstObject") fn first(array: Obj) -> u64
+    @objc("URLByAppendingPathComponent:") fn append(url: Obj, component: Obj) -> Obj
+    @objc("createDirectoryAtURL:withIntermediateDirectories:attributes:error:")
+    fn mkdir(fm: Obj, url: Obj, parents: bool, attrs: u64, error: u64) -> bool
+    @objc("dataWithContentsOfURL:options:error:") fn read(cls: Obj, url: Obj, flags: u64, mut error: u64) -> u64
+    @objc("code") fn code(error: Obj) -> i64
+    @objc("domain") fn domain(error: Obj) -> Obj
+    @objc("initWithData:encoding:") fn decode(s: Obj, data: Obj, encoding: u64) -> u64
+    @objc("dataUsingEncoding:") fn encode(s: Obj, encoding: u64) -> u64
+    @objc("writeToURL:options:error:") fn write(data: Obj, url: Obj, options: u64, error: u64) -> bool
+    @objc("performSelector:withObject:afterDelay:") fn later(target: Obj, sel: u64, arg: u64, delay: f64)
+    @objc("cancelPreviousPerformRequestsWithTarget:selector:object:")
+    fn cancel(cls: Obj, target: Obj, sel: u64, arg: u64)
+    @objc("setMessageText:") fn message(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn detail(alert: Obj, text: Obj)
+    @objc("runModal") fn modal(alert: Obj) -> i64
+    @objc("setStringValue:") fn status(label: Obj, value: Obj)
+    @c_symbol("bn_save") fn save_callback() -> std.ffi.CFn<fn(Obj, u64, u64) -> ()>
+    @c_symbol("bn_changed") fn change_callback() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+}
+
+fn alert(title: str, message: str) needs { NS, Disk } {
+    let box = create(c"NSAlert")
+    Disk.message(box, ns(title))
+    Disk.detail(box, ns(message))
+    let _ = Disk.modal(box)
+    NS.release(box)
+}
+
+fn read_note(url: Obj) -> Option<Obj> needs { NS, Disk } {
+    let error: u64 = 0
+    let data = Disk.read(NS.lookup(c"NSData"), url, 0, mut error)
+    if data == 0 {
+        // Only NSFileReadNoSuchFileError means a new note.
+        if error != 0 && Disk.code(obj(error)) == 260 &&
+            NS.equals(Disk.domain(obj(error)), ns("NSCocoaErrorDomain")) {
+            return .Some(ns(""))
+        }
+        return .None
+    }
+    let raw = Disk.decode(NS.alloc(NS.lookup(c"NSString")), obj(data), 4)
+    if raw == 0 { .None } else { .Some(NS.auto(obj(raw))) }
+}
+
+fn restore(view: Obj) -> bool needs { NS, Disk } {
+    let fm = Disk.manager(NS.lookup(c"NSFileManager"))
+    let root = Disk.first(Disk.directories(fm, 14, 1))
+    if root == 0 { return false }
+    let folder = Disk.append(obj(root), Disk.identifier(Disk.bundle(NS.lookup(c"NSBundle"))))
+    if !Disk.mkdir(fm, folder, true, 0, 0) { return false }
+    let url = Disk.append(folder, ns("Note.md"))
+    let .Some(source) = read_note(url) else { return false }
+    NS.set_string(view, source)
+    keep(view, c"bnURL", url)
+    true
+}
+
+fn cancel_save(view: Obj) needs { NS, Disk } {
+    Disk.cancel(NS.lookup(c"NSObject"), view, NS.sel(c"bnSave:"), 0)
+}
+
+// Synchronous on the main thread: a pending save cannot overtake a
+// close or quit. Keep dirty state and the live view on any failure.
+fn flush(view: Obj) -> bool needs { NS, Disk } {
+    cancel_save(view)
+    if number(view, c"bnAlert") != 0 { return false }
+    if NS.marked(view) { NS.unmark(view) }
+    if number(view, c"bnDirty") == 0 { return true }
+    let data = Disk.encode(NS.string(view), 4)
+    if data != 0 && Disk.write(obj(data), get(view, c"bnURL"), 1, 0) {
+        set_number(view, c"bnDirty", 0)
+        Disk.status(get(view, c"bnStatus"), ns("已保存"))
+        return true
+    }
+    Disk.status(get(view, c"bnStatus"), ns("保存失败"))
+    set_number(view, c"bnAlert", 1)
+    alert("笔记尚未保存", "草稿仍保留在窗口中。请检查磁盘空间和写入权限，继续编辑或再次关闭窗口即可重试。")
+    set_number(view, c"bnAlert", 0)
+    false
+}
+
+@c_fn("bn_save")
+pub fn save_pending(view: Obj, cmd: u64, sender: u64) {
+    provide { NS, Disk } {
+        if !NS.marked(view) { let _ = flush(view) }
+    }
+}
+
+fn schedule_save(view: Obj) needs { NS, Disk } {
+    set_number(view, c"bnDirty", 1)
+    Disk.status(get(view, c"bnStatus"), ns("保存中…"))
+    cancel_save(view)
+    Disk.later(view, NS.sel(c"bnSave:"), 0, 0.3)
+}
+
+@c_fn("bn_changed")
+pub fn changed(owner: Obj, cmd: u64, notification: Obj) {
+    provide { NS, Disk } {
+        schedule_save(editor())
+    }
+}

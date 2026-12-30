@@ -1,0 +1,138 @@
+namespace notes
+
+extern service Text {
+    @objc("textStorage") fn storage(view: Obj) -> Obj
+    @objc("getCharacters:range:") fn read(s: Obj, @ptr mut units: [u16], move r: Span)
+    @objc("selectedRange") fn selection(view: Obj) -> Span
+    @objc("setSelectedRange:") fn select(view: Obj, move r: Span)
+    @objc("scrollRangeToVisible:") fn scroll(view: Obj, move r: Span)
+    @objc("setTypingAttributes:") fn typing(view: Obj, attrs: Obj)
+    @objc("beginEditing") fn begin(storage: Obj)
+    @objc("endEditing") fn finish(storage: Obj)
+    @objc("isKeyWindow") fn active(panel: Obj) -> bool
+    @objc("firstResponder") fn responder(panel: Obj) -> u64
+    @objc("shouldChangeTextInRange:replacementString:") fn allow(view: Obj, move r: Span, s: Obj) -> bool
+    @objc("replaceCharactersInRange:withString:") fn replace(storage: Obj, move r: Span, s: Obj)
+    @objc("didChangeText") fn notify(view: Obj)
+    @objc("defaultCenter") fn center(cls: Obj) -> Obj
+    @objc("addObserver:selector:name:object:") fn observe(center: Obj, target: Obj, sel: u64, name: Obj, filter: Obj)
+    @objc("editedMask") fn mask(storage: Obj) -> u64
+    @objc("editedRange") fn range(storage: Obj) -> Span
+    @c_symbol("bn_storage") fn edit_cb() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+    @c_symbol("bn_render") fn render_cb() -> std.ffi.CFn<fn(Obj, u64, u64) -> ()>
+    @c_symbol("bn_selection") fn selection_cb() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+}
+
+fn snapshot(view: Obj) -> Vec<u16> needs { NS, Text } {
+    let s = NS.string(view)
+    let n = NS.length(s)
+    let u = Vec.filled<u16>(n, 0)
+    if n > 0 { Text.read(s, mut u, span(0, n)) }
+    move u
+}
+
+fn install(view: Obj, owner: Obj) -> u64 needs { NS, Text, StyleKit, Keys } {
+    let doc = parse(move snapshot(view), empty_doc(), span(0, 0))
+    let handle = std.hot.box_new(move doc)
+    set_number(view, c"bnModel", handle)
+    let center = Text.center(NS.lookup(c"NSNotificationCenter"))
+    Text.observe(center, owner, NS.sel(c"bnStorage:"), ns("NSTextStorageDidProcessEditingNotification"), Text.storage(view))
+    Text.select(view, span(0, 0))
+    render(view)
+    handle
+}
+
+// Undo and marked text also mutate storage. Record only character edits
+// here. Attribute writes inside this notification would re-enter TextKit.
+@c_fn("bn_storage")
+pub fn storage_changed(owner: Obj, cmd: u64, notification: Obj) {
+    provide { NS, Text, Disk, Bar } {
+        let view = editor()
+        let storage = Text.storage(view)
+        if Text.mask(storage) & 2 == 0 { return }
+        let range = Text.range(storage)
+        if range.at == 0 { Bar.repaint(view, true) }
+        if number(view, c"bnPending") != 0 {
+            set_number(view, c"bnStart", 0)
+            set_number(view, c"bnCount", NS.length(storage))
+        } else {
+            set_number(view, c"bnStart", range.at)
+            set_number(view, c"bnCount", range.len)
+            set_number(view, c"bnPending", 1)
+        }
+        schedule_save(view)
+        Disk.later(owner, NS.sel(c"bnRender:"), 0, 0.0)
+    }
+}
+
+fn sync(view: Obj, mut doc: Document) needs { NS, Text } {
+    if number(view, c"bnPending") != 0 {
+        let changed = span(number(view, c"bnStart"), number(view, c"bnCount"))
+        doc = parse(move snapshot(view), doc, changed)
+        set_number(view, c"bnPending", 0)
+    }
+}
+
+@c_fn("bn_render")
+pub fn repaint(owner: Obj, cmd: u64, notification: u64) {
+    provide { NS, Text, StyleKit, Keys } { render(editor()) }
+}
+
+@c_fn("bn_selection")
+pub fn selection_changed(owner: Obj, cmd: u64, notification: Obj) {
+    provide { NS, Text, StyleKit, Keys } {
+        // AppKit can still normalize pasted attributes after publishing
+        // the new selection. Let the scheduled storage callback style it.
+        if number(editor(), c"bnPending") == 0 { render(editor()) }
+    }
+}
+
+// The handle is taken only for synchronous work on the AppKit thread.
+// A nested selection notification cannot borrow the model during styling.
+fn render(view: Obj) needs { NS, Text, StyleKit, Keys } {
+    let handle = number(view, c"bnModel")
+    if handle == 0 || NS.marked(view) || number(view, c"bnDragging") != 0 { return }
+    let .Some(doc) = std.hot.try_box_take<Document>(handle) else { return }
+    let edited = number(view, c"bnPending") != 0
+    sync(view, mut doc)
+    let selection = Text.selection(view)
+    let focused = Text.active(panel()) && Text.responder(panel()) == view.raw && selection.at <= doc.units.len()
+    let visible = reveal(doc.rows, selection, focused)
+    let storage = Text.storage(view)
+    let started = false
+    let body = ordinary()
+    for i in 0..doc.rows.len() {
+        let raw = i >= visible.at && i < end(visible)
+        if !doc.rows[i].dirty && doc.rows[i].raw == raw { continue }
+        if !started { Text.begin(storage); started = true }
+        doc.rows[i].raw = raw
+        doc.rows[i].dirty = false
+        style_row(storage, doc.units, doc.rows[i], body)
+    }
+    if started { Text.finish(storage) }
+    if started || edited || focused { Text.typing(view, body) }
+    std.hot.box_put(handle, move doc)
+}
+
+fn apply_edit(view: Obj, edit: Plan, follow: bool) -> bool needs { NS, Text, Keys } {
+    let s = ns(edit.text)
+    Keys.separate(view)
+    if !Text.allow(view, edit.range, s) { return false }
+    Text.replace(Text.storage(view), edit.range, s)
+    Text.notify(view)
+    Text.select(view, edit.selection)
+    Keys.separate(view)
+    if follow { Text.scroll(view, edit.selection) }
+    true
+}
+
+fn perform(view: Obj, action: Action) -> bool needs { NS, Text, Keys } {
+    if NS.marked(view) { return false }
+    let handle = number(view, c"bnModel")
+    let .Some(doc) = std.hot.try_box_take<Document>(handle) else { return false }
+    sync(view, mut doc)
+    let edit = plan(doc, Text.selection(view), action)
+    std.hot.box_put(handle, move doc)
+    let .Some(change) = move edit else { return false }
+    apply_edit(view, change, true)
+}

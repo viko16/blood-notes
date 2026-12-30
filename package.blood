@@ -1,0 +1,8 @@
+Package {
+    name: "notes"
+    entry: "notes.main"
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "Foundation"] }
+    }
+}

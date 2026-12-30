@@ -1,0 +1,190 @@
+namespace notes
+
+extern service Win {
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    fn init(panel: Obj, move rect: Rect, style: u64, backing: u64, later: bool) -> Obj
+    @objc("setFloatingPanel:") fn floating(panel: Obj, b: bool)
+    @objc("setHidesOnDeactivate:") fn hides(panel: Obj, b: bool)
+    @objc("setReleasedWhenClosed:") fn releases(panel: Obj, b: bool)
+    @objc("setLevel:") fn level(panel: Obj, n: i64)
+    @objc("setCollectionBehavior:") fn spaces(panel: Obj, n: u64)
+    @objc("setContentMinSize:") fn minimum(panel: Obj, move size: Pair)
+    @objc("setTitleVisibility:") fn title(panel: Obj, n: i64)
+    @objc("setTitlebarAppearsTransparent:") fn transparent(panel: Obj, b: bool)
+    @objc("setFrameUsingName:") fn restore(panel: Obj, name: Obj) -> bool
+    @objc("setFrameAutosaveName:") fn autosave(panel: Obj, name: Obj) -> bool
+    @objc("center") fn center(panel: Obj)
+    @objc("makeKeyAndOrderFront:") fn front(panel: Obj, sender: u64)
+    @objc("makeFirstResponder:") fn focus(panel: Obj, view: Obj) -> bool
+    @objc("performClose:") fn close(panel: Obj, sender: u64)
+    @objc("setContentView:") fn content(panel: Obj, bg: Obj)
+    @objc("initWithFrame:") fn frame(view: Obj, move frame: Rect) -> Obj
+    @objc("setMaterial:") fn material(bg: Obj, n: i64)
+    @objc("setBlendingMode:") fn blending(bg: Obj, n: i64)
+    @objc("windowBackgroundColor") fn paper(cls: Obj) -> Obj
+    @objc("setBackgroundColor:") fn paper_color(window: Obj, ink: Obj)
+    @objc("addSubview:") fn add(bg: Obj, child: Obj)
+    @objc("setAutoresizingMask:") fn resize(view: Obj, flags: u64)
+    @objc("setDrawsBackground:") fn background(view: Obj, b: bool)
+    @objc("setHasVerticalScroller:") fn vertical(scroll: Obj, b: bool)
+    @objc("setAutohidesScrollers:") fn autohide(scroll: Obj, b: bool)
+    @objc("setDocumentView:") fn document(scroll: Obj, view: Obj)
+    @objc("setRichText:") fn rich(view: Obj, b: bool)
+    @objc("setAllowsUndo:") fn undo(view: Obj, b: bool)
+    @objc("setVerticallyResizable:") fn grows(view: Obj, b: bool)
+    @objc("setHorizontallyResizable:") fn wide(view: Obj, b: bool)
+    @objc("setMaxSize:") fn max_size(view: Obj, move size: Pair)
+    @objc("setTextContainerInset:") fn inset(view: Obj, move size: Pair)
+    @objc("textContainer") fn container(view: Obj) -> Obj
+    @objc("setWidthTracksTextView:") fn tracks(container: Obj, b: bool)
+    @objc("setLineFragmentPadding:") fn padding(container: Obj, n: f64)
+    @objc("setFont:") fn font(view: Obj, font: Obj)
+    @objc("systemFontOfSize:") fn system(cls: Obj, size: f64) -> Obj
+    @objc("setAutomaticQuoteSubstitutionEnabled:") fn quotes(view: Obj, b: bool)
+    @objc("setAutomaticDashSubstitutionEnabled:") fn dashes(view: Obj, b: bool)
+    @objc("setAutomaticTextReplacementEnabled:") fn replacement(view: Obj, b: bool)
+    @objc("setAutomaticSpellingCorrectionEnabled:") fn correction(view: Obj, b: bool)
+    @objc("setSmartInsertDeleteEnabled:") fn smart(view: Obj, b: bool)
+    @objc("setAutomaticLinkDetectionEnabled:") fn detection(view: Obj, b: bool)
+    @c_symbol("bn_launch") fn launch() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+    @c_symbol("bn_reopen") fn reopen() -> std.ffi.CFn<fn(Obj, u64, Obj, bool) -> bool>
+    @c_symbol("bn_close") fn closing() -> std.ffi.CFn<fn(Obj, u64, Obj) -> bool>
+    @c_symbol("bn_quit") fn quitting() -> std.ffi.CFn<fn(Obj, u64, Obj) -> u64>
+    @c_symbol("bn_cancel") fn cancel() -> std.ffi.CFn<fn(Obj, u64, u64) -> ()>
+}
+
+fn show() needs { NS, Win } {
+    NS.activate(app(), true)
+    Win.front(panel(), 0)
+    let _ = Win.focus(panel(), editor())
+}
+
+@c_fn("bn_launch")
+pub fn launch(owner: Obj, cmd: u64, notification: Obj) {
+    provide { NS, Win } { show() }
+}
+
+@c_fn("bn_reopen")
+pub fn reopen(owner: Obj, cmd: u64, application: Obj, visible: bool) -> bool {
+    provide { NS, Win } { show() }
+    false
+}
+
+@c_fn("bn_close")
+pub fn closing(owner: Obj, cmd: u64, window: Obj) -> bool {
+    provide { NS, Disk } { flush(editor()) }
+}
+
+@c_fn("bn_quit")
+pub fn quitting(owner: Obj, cmd: u64, application: Obj) -> u64 {
+    provide { NS, Disk } { if flush(editor()) { 1 } else { 0 } }
+}
+
+// Only the panel's final responder is inert. Esc still traverses the
+// input context and the standard NSTextView command machinery.
+@c_fn("bn_cancel")
+pub fn cancel(window: Obj, cmd: u64, sender: u64) {}
+
+fn assemble(owner: Obj, window: Obj, view: Obj, frame: Rect) needs { NS, Win, Bar, StyleKit } {
+    keep(owner, c"bnPanel", window)
+    keep(owner, c"bnEditor", view)
+    Win.floating(window, true)
+    Win.hides(window, false)
+    Win.releases(window, false)
+    Win.level(window, 3)
+    Win.spaces(window, 1 | (1 << 8))
+    Win.minimum(window, pair(280.0, 170.0))
+    Win.title(window, 1)
+    Win.transparent(window, true)
+    let bg = Win.frame(NS.alloc(NS.lookup(c"NSVisualEffectView")), frame)
+    Win.paper_color(window, Win.paper(NS.lookup(c"NSColor")))
+    Win.material(bg, 18)
+    Win.blending(bg, 1)
+    Win.content(window, bg)
+    controls(owner, bg, view, frame)
+    let area = Rect { x: 0.0, y: 42.0, w: frame.w, h: frame.h - 74.0 }
+    let scroll = Win.frame(NS.alloc(NS.lookup(c"NSScrollView")), area)
+    Bar.automatic(scroll, false)
+    Win.background(scroll, false)
+    Win.vertical(scroll, true)
+    Win.autohide(scroll, true)
+    Win.resize(scroll, 2 | 16)
+    Win.add(bg, scroll)
+    Win.rich(view, false)
+    Win.undo(view, true)
+    Win.quotes(view, false)
+    Win.dashes(view, false)
+    Win.replacement(view, false)
+    Win.correction(view, false)
+    Win.smart(view, false)
+    Win.detection(view, false)
+    Win.background(view, false)
+    Win.grows(view, true)
+    Win.wide(view, false)
+    Win.max_size(view, pair(10000000.0, 10000000.0))
+    Win.resize(view, 2)
+    Win.inset(view, pair(20.0, 13.0))
+    Win.tracks(Win.container(view), true)
+    Win.padding(Win.container(view), 0.0)
+    Win.font(view, Win.system(NS.lookup(c"NSFont"), 16.0))
+    Win.document(scroll, view)
+    NS.release(scroll)
+    NS.release(bg)
+    let name = ns("Note")
+    if !Win.restore(window, name) { Win.center(window) }
+    let _ = Win.autosave(window, name)
+}
+
+pub fn main() {
+    provide { NS, Win, Disk, Keys, Text, StyleKit, Layout, Bar } {
+        let pool = create(c"NSAutoreleasePool")
+        defer NS.release(pool)
+        let application = app()
+        let _ = NS.policy(application, 1)
+        let controller = NS.subclass(NS.lookup(c"NSObject"), c"BNController", 0)
+        bind(controller, c"applicationDidFinishLaunching:", Win.launch().raw(), c"v@:@")
+        bind(controller, c"applicationShouldHandleReopen:hasVisibleWindows:", Win.reopen().raw(), c"B@:@B")
+        bind(controller, c"applicationShouldTerminate:", Win.quitting().raw(), c"Q@:@")
+        bind(controller, c"windowShouldClose:", Win.closing().raw(), c"B@:@")
+        bind(controller, c"textDidChange:", Disk.change_callback().raw(), c"v@:@")
+        bind(controller, c"textView:doCommandBySelector:", Keys.command_cb().raw(), c"B@:@:")
+        bind(controller, c"bnStorage:", Text.edit_cb().raw(), c"v@:@")
+        bind(controller, c"bnFormat:", Bar.format_cb().raw(), c"v@:@")
+        bind(controller, c"bnRender:", Text.render_cb().raw(), c"v@:@")
+        bind(controller, c"textViewDidChangeSelection:", Text.selection_cb().raw(), c"v@:@")
+        bind(controller, c"windowDidBecomeKey:", Text.render_cb().raw(), c"v@:@")
+        bind(controller, c"windowDidResignKey:", Text.render_cb().raw(), c"v@:@")
+        NS.register(controller)
+        let floating = NS.subclass(NS.lookup(c"NSPanel"), c"BNPanel", 0)
+        bind(floating, c"cancelOperation:", Win.cancel().raw(), c"v@:@")
+        bind(floating, c"performKeyEquivalent:", Keys.callback().raw(), c"B@:@")
+        NS.register(floating)
+        let text = NS.subclass(NS.lookup(c"NSTextView"), c"BNEditor", 0)
+        bind(text, c"bnSave:", Disk.save_callback().raw(), c"v@:@")
+        bind(text, c"drawRect:", Layout.draw_cb().raw(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+        bind(text, c"mouseDown:", Layout.mouse_cb().raw(), c"v@:@")
+        bind(text, c"insertText:replacementRange:", Keys.insert_cb().raw(), c"v@:@{_NSRange=QQ}")
+        NS.register(text)
+        let owner = NS.create(controller)
+        defer NS.release(owner)
+        let frame = Rect { x: 0.0, y: 0.0, w: 400.0, h: 324.0 }
+        let window = Win.init(NS.alloc(floating), frame, 1 | 2 | 8 | (1 << 15), 2, false)
+        let view = Win.frame(NS.alloc(text), Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h - 74.0 })
+        let _ = Layout.layout(view)
+        assemble(owner, window, view, frame)
+        NS.release(view)
+        NS.release(window)
+        if !restore(view) {
+            NS.finish_launch(application)
+            NS.activate(application, true)
+            alert("无法读取笔记", "请检查 Application Support 中的笔记目录、文件权限和 UTF-8 编码后重新打开。原文件未改动。")
+            return
+        }
+        NS.delegate(application, owner)
+        NS.delegate(window, owner)
+        NS.delegate(view, owner)
+        let handle = install(view, owner)
+        NS.run(application)
+        std.hot.box_drop<Document>(handle)
+    }
+}

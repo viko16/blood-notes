@@ -1,0 +1,145 @@
+namespace notes
+
+extern service StyleKit {
+    @objc("dictionary") fn dictionary(cls: Obj) -> Obj
+    @objc("setObject:forKey:") fn put(attrs: Obj, value: Obj, key: Obj)
+    @objc("setAttributes:range:") fn base(storage: Obj, attrs: Obj, move r: Span)
+    @objc("addAttribute:value:range:") fn add(storage: Obj, key: Obj, value: Obj, move r: Span)
+    @objc("numberWithDouble:") fn decimal(cls: Obj, value: f64) -> Obj
+    @objc("setMinimumLineHeight:") fn height(p: Obj, value: f64)
+    @objc("setParagraphSpacing:") fn spacing(p: Obj, value: f64)
+    @objc("setParagraphSpacingBefore:") fn before(p: Obj, value: f64)
+    @objc("setFirstLineHeadIndent:") fn first(p: Obj, value: f64)
+    @objc("setHeadIndent:") fn hanging(p: Obj, value: f64)
+    @objc("systemFontOfSize:weight:") fn system(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("monospacedSystemFontOfSize:weight:") fn mono(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("labelColor") fn ink(cls: Obj) -> Obj
+    @objc("secondaryLabelColor") fn muted(cls: Obj) -> Obj
+    @objc("tertiaryLabelColor") fn faint(cls: Obj) -> Obj
+    @objc("clearColor") fn clear(cls: Obj) -> Obj
+    @objc("linkColor") fn blue(cls: Obj) -> Obj
+    @objc("controlAccentColor") fn accent(cls: Obj) -> Obj
+    @objc("separatorColor") fn divider(cls: Obj) -> Obj
+    @objc("colorWithAlphaComponent:") fn alpha(color: Obj, value: f64) -> Obj
+    @objc("URLWithString:") fn url(cls: Obj, s: Obj) -> u64
+    @objc("host") fn host(url: Obj) -> u64
+    @objc("scheme") fn scheme(url: Obj) -> u64
+}
+
+fn color() -> Obj needs { NS } { NS.lookup(c"NSColor") }
+fn font_class() -> Obj needs { NS } { NS.lookup(c"NSFont") }
+fn real(n: f64) -> Obj needs { NS, StyleKit } { StyleKit.decimal(NS.lookup(c"NSNumber"), n) }
+fn attributes(font: Obj, ink: Obj, paragraph: Obj) -> Obj needs { NS, StyleKit } {
+    let attrs = StyleKit.dictionary(NS.lookup(c"NSMutableDictionary"))
+    StyleKit.put(attrs, font, ns("NSFont"))
+    StyleKit.put(attrs, ink, ns("NSColor"))
+    StyleKit.put(attrs, paragraph, ns("NSParagraphStyle"))
+    attrs
+}
+fn paragraph(indent: f64, wrap: f64, after: f64) -> Obj needs { NS, StyleKit } {
+    let p = NS.auto(create(c"NSMutableParagraphStyle"))
+    StyleKit.height(p, 22.0)
+    StyleKit.spacing(p, after)
+    StyleKit.first(p, indent)
+    StyleKit.hanging(p, wrap)
+    p
+}
+fn ordinary() -> Obj needs { NS, StyleKit } {
+    attributes(StyleKit.system(font_class(), 16.0, 0.0), StyleKit.ink(color()), paragraph(0.0, 0.0, 4.0))
+}
+fn attribute(storage: Obj, key: str, value: Obj, a: u64, b: u64) needs { NS, StyleKit } {
+    if a < b { StyleKit.add(storage, ns(key), value, span(a, b - a)) }
+}
+fn syntax(storage: Obj, a: u64, b: u64, raw: bool) needs { NS, StyleKit } {
+    if a >= b { return }
+    if !raw { attribute(storage, "NSFont", StyleKit.system(font_class(), 0.01, 0.0), a, b) }
+    let tone = if raw { StyleKit.muted(color()) } else { StyleKit.clear(color()) }
+    attribute(storage, "NSColor", tone, a, b)
+}
+
+fn web_url(s: str) -> Option<Obj> needs { NS, StyleKit, Keys } {
+    let raw = StyleKit.url(NS.lookup(c"NSURL"), ns(s))
+    if raw == 0 { return .None }
+    let url = obj(raw)
+    let scheme = StyleKit.scheme(url)
+    let host = StyleKit.host(url)
+    if scheme == 0 || host == 0 || NS.length(obj(host)) == 0 { return .None }
+    let key = Keys.lower(obj(scheme))
+    if NS.equals(key, ns("https")) || NS.equals(key, ns("http")) { .Some(url) } else { .None }
+}
+
+fn style_inline(storage: Obj, u: [u16], r: Row, size: f64) needs { NS, StyleKit, Keys } {
+    let parts = scan(u, r.body, r.stop)
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let content = inline_content(part)
+        let a = content.at
+        let b = end(content)
+        let style = part.style
+        if style == .Bold || style == .Both {
+            attribute(storage, "NSFont", StyleKit.system(font_class(), size, 0.4), a, b)
+        }
+        if style == .Italic || style == .Both {
+            // TextKit 1 applies the skew even to fallback fonts without
+            // an italic face, including Chinese glyphs in mixed text.
+            attribute(storage, "NSObliqueness", real(0.22), a, b)
+        }
+        if style == .Strike { attribute(storage, "NSStrikethrough", real(1.0), a, b) }
+        if style == .Mono {
+            attribute(storage, "NSFont", StyleKit.mono(font_class(), size - 1.0, 0.0), a, b)
+            attribute(storage, "NSBackgroundColor", StyleKit.alpha(StyleKit.ink(color()), 0.08), a, b)
+        }
+        if style == .Link || style == .URL {
+            let dest = if style == .Link { source(u, part.right + 2, part.stop - 1) } else { source(u, a, b) }
+            if web_url(dest) is .Some(url) {
+                attribute(storage, "NSColor", StyleKit.blue(color()), a, b)
+                if !r.raw { attribute(storage, "NSLink", url, a, b) }
+            } else {
+                // Keep invalid and unsupported links literal.
+                parts[i].left = part.start
+                parts[i].right = part.stop
+            }
+        }
+    }
+    // Delimiters last, so enclosing font runs cannot uncover nested syntax.
+    for part in parts {
+        let content = inline_content(part)
+        syntax(storage, part.start, content.at, r.raw)
+        syntax(storage, end(content), part.stop, r.raw)
+    }
+}
+
+fn list_left(r: Row) -> f64 { r.level.to_f64() * 24.0 }
+
+fn style_row(storage: Obj, u: [u16], r: Row, body: Obj) needs { NS, StyleKit, Keys } {
+    if r.next == r.start { return }
+    let size = 16.0
+    let base = body
+    let kind = r.kind
+    if kind == .Heading {
+        let sizes: [f64; 6] = [28.0, 24.0, 21.0, 19.0, 17.0, 16.0]
+        size = sizes[r.level.to_u64() - 1]
+        let p = paragraph(0.0, 0.0, 6.0)
+        if r.start > 0 { StyleKit.before(p, 7.0) }
+        base = attributes(StyleKit.system(font_class(), size, 0.35), StyleKit.ink(color()), p)
+    } else if listed(kind) {
+        let wrap = list_left(r) + if kind == .Ordered { 29.0 } else { 24.0 }
+        let indent = if r.raw { 0.0 } else if kind == .Ordered { list_left(r) } else { wrap }
+        base = attributes(StyleKit.system(font_class(), size, 0.0), StyleKit.ink(color()), paragraph(indent, wrap, 5.0))
+    } else if kind == .Quote {
+        let inset = if r.raw { 0.0 } else { 15.0 }
+        base = attributes(StyleKit.system(font_class(), size, 0.0), StyleKit.muted(color()), paragraph(inset, 15.0, 4.0))
+    } else if fenced(kind) {
+        base = attributes(StyleKit.mono(font_class(), 15.0, 0.0), StyleKit.ink(color()), paragraph(12.0, 12.0, 0.0))
+    }
+    StyleKit.base(storage, base, span(r.start, r.next - r.start))
+    if kind == .Ordered && !r.raw {
+        syntax(storage, r.start, r.marker, false)
+        attribute(storage, "NSColor", StyleKit.muted(color()), r.marker, r.body)
+    } else { syntax(storage, r.start, r.body, r.raw) }
+    if kind == .Task && u[r.marker + 3] != 32 {
+        attribute(storage, "NSColor", StyleKit.muted(color()), r.body, r.stop)
+        attribute(storage, "NSStrikethrough", real(1.0), r.body, r.stop)
+    }
+    if !fenced(kind) && r.body < r.stop { style_inline(storage, u, r, size) }
+}

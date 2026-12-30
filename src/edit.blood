@@ -1,0 +1,255 @@
+namespace notes
+
+@derive(Copy, Eq)
+enum Action {
+    Return, Space, Tab, Backtab, Bullet, Ordered, Task, Quote, Fence,
+    H1, H2, H3, Plain, Bold, Italic, Strike, Mono, Link
+}
+
+struct Plan { range: Span, text: str, selection: Span }
+
+fn change(a: u64, b: u64, move text: str, selection: Span) -> Option<Plan> {
+    .Some(Plan { range: span(a, b - a), text: move text, selection })
+}
+
+fn box_edit(doc: Document, index: u64, selection: Span) -> Option<Plan> {
+    if index >= doc.rows.len() || doc.rows[index].kind != .Task { return .None }
+    let at = doc.rows[index].marker + 3
+    change(at, at + 1, if doc.units[at] == 32 { "x" } else { " " }, selection)
+}
+
+fn marker_number(u: [u16], r: Row) -> u64 {
+    let n: u64 = 0
+    for j in r.marker..(r.body - 2) { n = n * 10 + u[j].to_u64() - 48 }
+    n
+}
+
+fn continuation(doc: Document, index: u64, caret: u64, space: bool) -> Option<Plan> {
+    let u = doc.units.view_of()
+    let r = doc.rows[index]
+    let m = r.marker
+    if space {
+        if r.kind != .Text || caret < m + 2 || caret > m + 3 { return .None }
+        let prefix = source(u, m, caret)
+        if prefix != "[]" && prefix != "[ ]" { return .None }
+        return change(m, caret, "- [ ] ", span(m + 6, 0))
+    }
+    if (!listed(r.kind) && r.kind != .Quote) || caret < r.body || caret > r.stop { return .None }
+    if spaces(u, r.body, r.stop) == r.stop {
+        if listed(r.kind) && m > r.start {
+            let cut = indent_width(u, r)
+            return change(r.start, r.start + cut, "", span(caret - cut, 0))
+        }
+        return change(r.start, r.stop, "", span(r.start, 0))
+    }
+    let text = if r.next == r.stop + 2 { "\r\n" } else { "\n" }
+    text.push(source(u, r.start, m))
+    let number: u64 = 0
+    if r.kind == .Ordered {
+        number = marker_number(u, r) + 1
+        text.push("$number")
+        text.push(source(u, r.body - 2, r.body))
+    } else if r.kind == .Task {
+        text.push(source(u, m, m + 1))
+        text.push(" [ ] ")
+    } else { text.push(source(u, m, r.body)) }
+    let after = span(caret + std.utf16.utf8_to_utf16(text).len(), 0)
+    let stop = caret
+    if r.kind == .Ordered {
+        for j in (index + 1)..doc.rows.len() {
+            let item = doc.rows[j]
+            if item.kind == .Blank || (listed(item.kind) && item.level > r.level) { continue }
+            if item.kind != .Ordered || item.level != r.level { break }
+            number += 1
+            if marker_number(u, item) != number {
+                text.push(source(u, stop, item.marker))
+                text.push("$number")
+                stop = item.body - 2
+            }
+        }
+    }
+    change(caret, stop, move text, after)
+}
+
+fn indent_width(u: [u16], r: Row) -> u64 {
+    let i = r.start
+    if i < r.marker && u[i] == 9 { return 1 }
+    while i < r.marker && i - r.start < 4 && u[i] == 32 { i += 1 }
+    i - r.start
+}
+
+fn unwrapped(pos: u64, first: u64, last: u64) -> u64 {
+    std.num.clamp(pos, first, last) - first
+}
+
+fn toggle_fence(doc: Document, lines: Span, sel: Span) -> Option<Plan> {
+    let u = doc.units.view_of()
+    let first = doc.rows[lines.at]
+    let last = doc.rows[end(lines) - 1]
+    if fenced(first.kind) {
+        let block = reveal(doc.rows, span(first.start, 0), true)
+        if end(lines) > end(block) { return .None }
+        let open = doc.rows[block.at]
+        let close = doc.rows[end(block) - 1]
+        let a = open.next
+        let b = if close.kind == .Close && block.len > 1 { doc.rows[end(block) - 2].stop } else { close.stop }
+        let b2 = std.num.max(a, b)
+        let start = unwrapped(sel.at, a, b2)
+        let stop = unwrapped(end(sel), a, b2)
+        return change(open.start, close.stop, source(u, a, b2), span(open.start + start, stop - start))
+    }
+    for j in lines.at..end(lines) { if fenced(doc.rows[j].kind) { return .None } }
+    let body = source(u, first.start, last.stop)
+    let selection = if sel.len == 0 { span(sel.at + 4, 0) } else { span(first.start + 4, last.stop - first.start) }
+    change(first.start, last.stop, "```\n${body}\n```", selection)
+}
+
+fn inline_edit(doc: Document, r: Row, sel: Span, action: Action) -> Option<Plan> {
+    if fenced(r.kind) || r.kind == .Rule || sel.at > r.stop { return .None }
+    let u = doc.units.view_of()
+    let a = sel.at
+    let b = std.num.min(end(sel), r.stop)
+    if sel.len > 0 {
+        a = spaces(u, a, b)
+        while b > a && blank(u[b - 1]) { b -= 1 }
+        if a == b { return .None }
+    }
+    let spans = scan(u, r.body, r.stop)
+    for part in spans {
+        let matches = match action {
+            .Bold => part.style == .Bold || part.style == .Both,
+            .Italic => part.style == .Italic || part.style == .Both,
+            .Strike => part.style == .Strike,
+            .Mono => part.style == .Mono,
+            .Link => part.style == .Link,
+            _ => false,
+        }
+        if !matches { continue }
+        let inside = a >= part.left && b <= part.right
+        if (a == b && inside) || (a == part.left && b == part.right) ||
+            (a == part.start && b == part.stop) || (action == .Link && a >= part.start && b <= part.stop) {
+            if part.style == .Link && part.left == part.right && source(u, part.start, part.stop) == "[](url)" {
+                return change(part.start, part.stop, "", span(part.start, 0))
+            }
+            let keep = if part.style != .Both { 0u64 } else if action == .Bold { 1u64 } else { 2u64 }
+            let content = inline_content(part)
+            let start = unwrapped(a, content.at, end(content))
+            let stop = unwrapped(b, content.at, end(content))
+            return change(part.start, part.stop, source(u, content.at - keep, end(content) + keep),
+                span(part.start + keep + start, stop - start))
+        }
+    }
+    if action == .Link {
+        let inner = source(u, a, b)
+        if a == b { return change(a, b, "[](url)", span(a + 1, 0)) }
+        if web_end(u, a, b) == b { return change(a, b, "[$inner]($inner)", span(a + 1, b - a)) }
+        return change(a, b, "[$inner](url)", span(b + 3, 3))
+    }
+    let chosen = span(a, b - a)
+    if a == b && a >= r.body {
+        while a > r.body && char_word(u[a - 1]) { a -= 1 }
+        while b < r.stop && char_word(u[b]) { b += 1 }
+    }
+    let inner = source(u, a, b)
+    let mark = match action {
+        .Bold => "**", .Italic => "_", .Strike => "~~", .Mono => "`", _ => return .None,
+    }
+    // Underscores inside words are literal (including Chinese words).
+    if action == .Italic && ((a > r.body && char_word(u[a - 1])) || (b < r.stop && char_word(u[b]))) {
+        mark = "*"
+    }
+    let left = mark.clone()
+    let right = mark.clone()
+    if action == .Mono && inner.contains("`") {
+        while inner.contains(mark) { mark.push("`") }
+        left = "${mark} "
+        right = " ${mark}"
+    }
+    change(a, b, "${left}${inner}${right}", span(chosen.at + left.len(), chosen.len))
+}
+
+fn map_offset(pos: u64, at: u64, stop: u64, written: u64) -> u64 {
+    if pos <= at && at != stop { return pos }
+    if pos < at { return pos }
+    if pos < stop { return at + std.num.min(pos - at, written) }
+    pos - (stop - at) + written
+}
+
+// Fold prefix changes into one replacement. Map both selection edges,
+// including a caret inside a removed prefix, through each change.
+fn block_edit(doc: Document, lines: Span, sel: Span, action: Action) -> Option<Plan> {
+    let u = doc.units.view_of()
+    let all_quotes = true
+    for i in lines.at..end(lines) {
+        let r = doc.rows[i]
+        if r.kind != .Quote && r.kind != .Blank { all_quotes = false }
+        if (action == .Tab || action == .Backtab) && !listed(r.kind) { return .None }
+    }
+    let base = doc.rows[lines.at].start
+    let stop = base
+    let left = sel.at
+    let right = end(sel)
+    let offset: i64 = 0
+    let output = ""
+    let order: u64 = 0
+    for i in lines.at..end(lines) {
+        let r = doc.rows[i]
+        if fenced(r.kind) || r.kind == .Rule || (lines.len > 1 && r.kind == .Blank) { continue }
+        let a = r.marker
+        let b = a
+        let prefix = ""
+        if action == .Tab || action == .Backtab {
+            a = r.start
+            b = a
+            if action == .Tab {
+                if r.level >= 6 { continue }
+                prefix = "    "
+            } else { b += indent_width(u, r) }
+        } else if action == .Quote {
+            if r.kind == .Quote {
+                if !all_quotes { continue }
+                b += 1
+                if b < r.stop && blank(u[b]) { b += 1 }
+            } else { prefix = "> " }
+        } else if action == .Ordered || action == .Bullet || action == .Task {
+            if !listed(r.kind) && r.kind != .Text && r.kind != .Blank { continue }
+            if listed(r.kind) { b = r.body }
+            if action == .Ordered && r.kind != .Ordered { order += 1; prefix = "$order. " }
+            if action == .Bullet && r.kind != .Bullet { prefix = "- " }
+            if action == .Task && r.kind != .Task { prefix = "- [ ] " }
+        } else {
+            if r.kind != .Heading && r.kind != .Text && r.kind != .Blank { continue }
+            a = r.start
+            if r.kind == .Heading { b = r.body }
+            if action == .H1 && r.level != 1 { prefix = "# " }
+            if action == .H2 && r.level != 2 { prefix = "## " }
+            if action == .H3 && r.level != 3 { prefix = "### " }
+        }
+        if a == b && prefix.is_empty() { continue }
+        output.push(source(u, stop, a))
+        output.push(prefix)
+        let x = (a.to_i64() + offset).to_u64()
+        let y = x + (b - a)
+        left = map_offset(left, x, y, prefix.len())
+        right = map_offset(right, x, y, prefix.len())
+        offset += prefix.len().to_i64() - (b - a).to_i64()
+        stop = b
+    }
+    if stop == base && output.is_empty() { return .None }
+    change(base, stop, move output, span(left, right - left))
+}
+
+fn plan(doc: Document, sel: Span, action: Action) -> Option<Plan> {
+    if sel.at > doc.units.len() || sel.len > doc.units.len() - sel.at || doc.rows.is_empty() { return .None }
+    let lines = touched(doc.rows, sel)
+    if action == .Return || action == .Space {
+        if sel.len != 0 { return .None }
+        return continuation(doc, lines.at, sel.at, action == .Space)
+    }
+    if action == .Fence { return toggle_fence(doc, lines, sel) }
+    if action == .Bold || action == .Italic || action == .Strike || action == .Mono || action == .Link {
+        if lines.len != 1 { return .None }
+        return inline_edit(doc, doc.rows[lines.at], sel, action)
+    }
+    block_edit(doc, lines, sel, action)
+}

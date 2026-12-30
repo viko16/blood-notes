@@ -1,0 +1,105 @@
+namespace notes
+
+extern service Keys {
+    @objc("modifierFlags") fn modifiers(event: Obj) -> u64
+    @objc("keyCode") fn code(event: Obj) -> u16
+    @objc("isARepeat") fn repeated(event: Obj) -> bool
+    @objc("charactersIgnoringModifiers") fn characters(event: Obj) -> u64
+    @objc("lowercaseString") fn lower(s: Obj) -> Obj
+    @objc("copy:") fn copy(view: Obj, sender: u64)
+    @objc("paste:") fn paste(view: Obj, sender: u64)
+    @objc("cut:") fn cut(view: Obj, sender: u64)
+    @objc("selectAll:") fn select(view: Obj, sender: u64)
+    @objc("undoManager") fn history(view: Obj) -> Obj
+    @objc("breakUndoCoalescing") fn separate(view: Obj)
+    @objc("undo") fn undo(manager: Obj)
+    @objc("redo") fn redo(manager: Obj)
+    @objc_super("performKeyEquivalent:") fn fallback(window: Obj, cls: Obj, event: Obj) -> bool
+    @c_symbol("bn_key") fn callback() -> std.ffi.CFn<fn(Obj, u64, Obj) -> bool>
+    @c_symbol("bn_command") fn command_cb() -> std.ffi.CFn<fn(Obj, u64, Obj, u64) -> bool>
+    @c_symbol("bn_insert") fn insert_cb() -> std.ffi.CFn<fn(Obj, u64, Obj, move Span) -> ()>
+    @objc("isKindOfClass:") fn instance(obj: Obj, cls: Obj) -> bool
+    @objc_super("insertText:replacementRange:") fn insert(view: Obj, cls: Obj, s: Obj, move r: Span)
+}
+
+@c_fn("bn_command")
+pub fn command(owner: Obj, cmd: u64, view: Obj, sel: u64) -> bool {
+    provide { NS, Text, Keys } {
+        if sel == NS.sel(c"insertNewline:") { return perform(view, .Return) }
+        if sel == NS.sel(c"insertTab:") { return perform(view, .Tab) }
+        if sel == NS.sel(c"insertBacktab:") { return perform(view, .Backtab) }
+        false
+    }
+}
+
+@c_fn("bn_insert")
+pub fn insert_text(view: Obj, cmd: u64, s: Obj, move r: Span) {
+    provide { NS, Text, Keys } {
+        if !NS.marked(view) && (r.at == 0x7fffffffffffffff || r == Text.selection(view)) &&
+            Keys.instance(s, NS.lookup(c"NSString")) && NS.equals(s, ns(" ")) && perform(view, .Space) {
+            return
+        }
+        Keys.insert(view, NS.lookup(c"BNEditor"), s, r)
+    }
+}
+
+fn chord(flags: u64, key: Obj, code: u16) -> Option<Action> needs { NS } {
+    if flags == 0x100000 {
+        if NS.equals(key, ns("b")) { return .Some(.Bold) }
+        if NS.equals(key, ns("i")) { return .Some(.Italic) }
+        if NS.equals(key, ns("e")) { return .Some(.Mono) }
+        if NS.equals(key, ns("k")) { return .Some(.Link) }
+    }
+    if flags == 0x120000 {
+        if NS.equals(key, ns("x")) { return .Some(.Strike) }
+        if NS.equals(key, ns("b")) { return .Some(.Quote) }
+        if code == 26 { return .Some(.Ordered) }
+        if code == 28 { return .Some(.Bullet) }
+        if code == 25 { return .Some(.Task) }
+    }
+    if flags == 0x180000 {
+        if NS.equals(key, ns("c")) { return .Some(.Fence) }
+        if code == 18 { return .Some(.H1) }
+        if code == 19 { return .Some(.H2) }
+        if code == 20 { return .Some(.H3) }
+        if code == 29 { return .Some(.Plain) }
+    }
+    .None
+}
+
+fn shortcut(window: Obj, event: Obj) -> bool needs { NS, Win, Keys, Text } {
+    let flags = Keys.modifiers(event) & 0x1e0000
+    let raw = Keys.characters(event)
+    if flags & 0x100000 == 0 || raw == 0 { return false }
+    let key = Keys.lower(obj(raw))
+    let view = editor()
+    if flags == 0x100000 {
+        if NS.equals(key, ns("w")) { Win.close(window, 0); return true }
+        if NS.equals(key, ns("q")) { NS.terminate(app(), 0); return true }
+        if NS.equals(key, ns("a")) { Keys.select(view, 0); return true }
+        if NS.equals(key, ns("c")) { Keys.copy(view, 0); return true }
+        if NS.equals(key, ns("v")) { Keys.paste(view, 0); return true }
+        if NS.equals(key, ns("x")) { Keys.cut(view, 0); return true }
+    }
+    if NS.marked(view) { return false }
+    if chord(flags, key, Keys.code(event)) is .Some(action) {
+        if !Keys.repeated(event) { let _ = perform(view, action) }
+        return true
+    }
+    if (flags == 0x100000 || flags == 0x120000) && NS.equals(key, ns("z")) {
+        if !Keys.repeated(event) {
+            Keys.separate(view)
+            if flags == 0x100000 { Keys.undo(Keys.history(view)) }
+            else { Keys.redo(Keys.history(view)) }
+        }
+        return true
+    }
+    false
+}
+
+@c_fn("bn_key")
+pub fn key_equivalent(window: Obj, cmd: u64, event: Obj) -> bool {
+    provide { NS, Win, Keys, Text } {
+        shortcut(window, event) || Keys.fallback(window, NS.lookup(c"BNPanel"), event)
+    }
+}
