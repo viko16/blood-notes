@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ['**']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ !github.event.deleted }}
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.28
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz \
+            -o blood.tar.gz
+          echo '67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  blood.tar.gz' | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          ./toolchain/blood --version
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Test, build and verify the app archive
+        run: |
+          set -euo pipefail
+          make test
+          make archive
+          ditto -x -k build/Blood-Notes-macOS-arm64.zip "$RUNNER_TEMP/check"
+          app="$RUNNER_TEMP/check/Blood Notes.app"
+          test -x "$app/Contents/MacOS/BloodNotes"
+          test "$(lipo -archs "$app/Contents/MacOS/BloodNotes")" = arm64
+          codesign --verify --strict "$app"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-app
+          path: build/Blood-Notes-macOS-arm64.zip
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: macos-app
+      - name: Publish the tagged build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          asset=Blood-Notes-macOS-arm64.zip
+          if draft=$(gh release view --json isDraft --jq .isDraft -- "$TAG"); then
+            gh release upload --clobber -- "$TAG" "$asset"
+            if [[ "$draft" == true ]]; then
+              gh release edit --draft=false -- "$TAG"
+            fi
+          else
+            gh release create --verify-tag --title="$TAG" \
+              --notes="macOS 15+ · Apple Silicon · Ad hoc signed, not notarized." -- "$TAG" "$asset"
+          fi
