@@ -23,4 +23,4 @@ Blood Notes 没有 Dock 或菜单栏图标。按 ⌘W 关闭窗口后，从 Find
 
 笔记自动保存在 `~/Library/Application Support/app.bloodnotes.editor/Note.md`。右下角显示“已保存”才表示写入成功。清空编辑器也会清空文件。
 
-[开发文档](DEVELOPMENT.md) · [MIT](LICENSE) · [Blood 运行时声明](notices/Blood.txt) · 编辑交互参考 [Tinycast Notes](https://tinycast.dev/docs/features/notes/)
+[开发文档](DEVELOPMENT.md) · [MIT](LICENSE) · 编辑交互参考 [Tinycast Notes](https://tinycast.dev/docs/features/notes/)

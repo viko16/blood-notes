@@ -5,7 +5,7 @@ CONTENTS := $(APP)/Contents
 app:
 	mkdir -p "$(CONTENTS)/MacOS" "$(CONTENTS)/Resources"
 	cp Info.plist "$(CONTENTS)/Info.plist"
-	cp notices/Blood.txt "$(CONTENTS)/Resources/Blood.txt"
+	test ! -f "$(CONTENTS)/Resources/Blood.txt" || trash "$(CONTENTS)/Resources/Blood.txt"
 	cp LICENSE "$(CONTENTS)/Resources/LICENSE"
 	blood build --release --opt z --lto full -o "$(CONTENTS)/MacOS/BloodNotes"
 	codesign --force --sign - "$(APP)"
