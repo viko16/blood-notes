@@ -1,0 +1,132 @@
+namespace notes
+
+extern service Screens {
+    @objc("mouseLocation") fn mouse(cls: Obj) -> Pair
+    @objc("screens") fn all(cls: Obj) -> Obj
+    @objc("count") fn count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn at(array: Obj, index: u64) -> Obj
+    @objc("mainScreen") fn main_screen(cls: Obj) -> u64
+    @objc("screen") fn screen(window: Obj) -> u64
+    @objc("frame") fn frame(receiver: Obj) -> Rect
+    @objc("visibleFrame") fn usable(screen: Obj) -> Rect
+    @objc("setFrame:display:") fn place(window: Obj, move frame: Rect, display: bool)
+    fn contains(move point: Pair, move frame: Rect, flipped: bool) -> bool = "NSMouseInRect"
+    @objc("standardUserDefaults") fn defaults(cls: Obj) -> Obj
+    @objc("setObject:forKey:") fn save(defaults: Obj, value: Obj, key: Obj)
+    @objc("stringForKey:") fn read(defaults: Obj, key: Obj) -> u64
+    @objc("scannerWithString:") fn scanner(cls: Obj, text: Obj) -> Obj
+    @objc("scanDouble:") fn scan(scanner: Obj, mut value: f64) -> bool
+    @c_symbol("bn_placement") fn placement_cb() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+}
+
+fn minimum_size() -> Pair { pair(280.0, 170.0) }
+fn initial_frame() -> Rect { Rect { x: 0.0, y: 0.0, w: 400.0, h: 324.0 } }
+
+// Keep the gap to the nearer edge. Elsewhere preserve the fraction
+// of the space the window can travel along this axis.
+fn offset(gap: f64, travel: f64, available: f64) -> f64 {
+    if travel == available { return std.num.clamp(gap, 0.0, available) }
+    let edge = 96.0
+    let opposite = travel - gap
+    if travel <= 0.0 {
+        // A spanning window may still have one edge inside the source display.
+        if opposite < 0.0 && gap >= 0.0 && gap <= edge { return std.num.min(gap, available) }
+        if gap < 0.0 && opposite >= 0.0 && opposite <= edge { return std.num.max(available - opposite, 0.0) }
+        return available / 2.0
+    }
+    if gap <= edge && gap < opposite { return std.num.clamp(gap, 0.0, available) }
+    if opposite <= edge && opposite < gap { return available - std.num.clamp(opposite, 0.0, available) }
+    gap / travel * available
+}
+
+fn relocate(frame: Rect, source: Rect, target: Rect) -> Rect {
+    let minimum = minimum_size()
+    let w = std.num.min(std.num.max(frame.w, minimum.x), target.w)
+    let h = std.num.min(std.num.max(frame.h, minimum.y), target.h)
+    let x = target.x + offset(frame.x - source.x, source.w - frame.w, target.w - w)
+    let y = target.y + offset(frame.y - source.y, source.h - frame.h, target.h - h)
+    Rect { x, y, w, h }
+}
+
+// In AppKit coordinates the top row belongs to this screen, not the one above.
+fn under_mouse(frame: Rect, p: Pair) -> bool needs { Screens } {
+    Screens.contains(p, frame, false)
+}
+
+fn mouse_screen(screens: Obj) -> Option<Obj> needs { NS, Screens } {
+    let p = Screens.mouse(NS.lookup(c"NSEvent"))
+    for i in 0..Screens.count(screens) {
+        let screen = Screens.at(screens, i)
+        if under_mouse(Screens.frame(screen), p) { return .Some(screen) }
+    }
+    let fallback = Screens.main_screen(NS.lookup(c"NSScreen"))
+    if fallback == 0 { .None } else { .Some(obj(fallback)) }
+}
+
+fn preferences() -> Obj needs { NS, Screens } {
+    Screens.defaults(NS.lookup(c"NSUserDefaults"))
+}
+
+// Save one global placement. Fitting a hidden panel onto a smaller display
+// must not replace the user's preferred size or margins for the return trip.
+@c_fn("bn_placement")
+pub fn remember_panel(owner: Obj, cmd: u64, notification: Obj) {
+    provide { NS, Win, Screens } {
+        let window = panel()
+        if !Win.visible(window) { return }
+        let screen = Screens.screen(window)
+        if screen == 0 { return }
+        let f = Screens.frame(window)
+        let s = Screens.usable(obj(screen))
+        let value = ns("${f.x} ${f.y} ${f.w} ${f.h} ${s.x} ${s.y} ${s.w} ${s.h}")
+        Screens.save(preferences(), value, ns("NotePlacement"))
+    }
+}
+
+fn scan_rect(scanner: Obj) -> Option<Rect> needs { Screens } {
+    let r = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if Screens.scan(scanner, mut r.x) && Screens.scan(scanner, mut r.y) &&
+        Screens.scan(scanner, mut r.w) && Screens.scan(scanner, mut r.h) &&
+        r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() &&
+        r.w > 0.0 && r.h > 0.0 {
+        return .Some(r)
+    }
+    .None
+}
+
+fn saved_frame(screens: Obj, target: Rect) -> Option<Rect> needs { NS, Screens } {
+    let prefs = preferences()
+    let saved = Screens.read(prefs, ns("NotePlacement"))
+    let raw = if saved == 0 { Screens.read(prefs, ns("NSWindow Frame Note")) } else { saved }
+    if raw == 0 { return .None }
+    let scanner = Screens.scanner(NS.lookup(c"NSScanner"), obj(raw))
+    let .Some(frame) = scan_rect(scanner) else { return .None }
+    let .Some(source) = scan_rect(scanner) else { return .None }
+    // AppKit's old autosave rectangle can include the Dock. Use the actual
+    // work area if that display is still connected in the same layout.
+    if saved == 0 {
+        for i in 0..Screens.count(screens) {
+            let screen = Screens.at(screens, i)
+            let full = Screens.frame(screen)
+            let area = Screens.usable(screen)
+            if source.x == full.x && source.y == full.y && source.w == full.w &&
+                (source.h == full.h || source.h == area.y + area.h - full.y) {
+                return .Some(relocate(frame, area, target))
+            }
+        }
+    }
+    .Some(relocate(frame, source, target))
+}
+
+fn position_panel(window: Obj) needs { NS, Screens } {
+    let screens = Screens.all(NS.lookup(c"NSScreen"))
+    let .Some(screen) = mouse_screen(screens) else { return }
+    let target = Screens.usable(screen)
+    if saved_frame(screens, target) is .Some(frame) {
+        Screens.place(window, frame, false)
+    } else {
+        // With no previous travel on either axis, both offsets default to center.
+        let initial = initial_frame()
+        Screens.place(window, relocate(initial, initial, target), false)
+    }
+}

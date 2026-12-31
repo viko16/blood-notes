@@ -11,9 +11,7 @@ extern service Win {
     @objc("setContentMinSize:") fn minimum(panel: Obj, move size: Pair)
     @objc("setTitleVisibility:") fn title(panel: Obj, n: i64)
     @objc("setTitlebarAppearsTransparent:") fn transparent(panel: Obj, b: bool)
-    @objc("setFrameUsingName:") fn restore(panel: Obj, name: Obj) -> bool
-    @objc("setFrameAutosaveName:") fn autosave(panel: Obj, name: Obj) -> bool
-    @objc("center") fn center(panel: Obj)
+    @objc("isVisible") fn visible(panel: Obj) -> bool
     @objc("makeKeyAndOrderFront:") fn front(panel: Obj, sender: u64)
     @objc("makeFirstResponder:") fn focus(panel: Obj, view: Obj) -> bool
     @objc("performClose:") fn close(panel: Obj, sender: u64)
@@ -53,20 +51,22 @@ extern service Win {
     @c_symbol("bn_cancel") fn cancel() -> std.ffi.CFn<fn(Obj, u64, u64) -> ()>
 }
 
-fn show() needs { NS, Win } {
+fn show() needs { NS, Win, Screens } {
+    let window = panel()
+    if !Win.visible(window) { position_panel(window) }
     NS.activate(app(), true)
-    Win.front(panel(), 0)
-    let _ = Win.focus(panel(), editor())
+    Win.front(window, 0)
+    let _ = Win.focus(window, editor())
 }
 
 @c_fn("bn_launch")
 pub fn launch(owner: Obj, cmd: u64, notification: Obj) {
-    provide { NS, Win } { show() }
+    provide { NS, Win, Screens } { show() }
 }
 
 @c_fn("bn_reopen")
 pub fn reopen(owner: Obj, cmd: u64, application: Obj, visible: bool) -> bool {
-    provide { NS, Win } { show() }
+    provide { NS, Win, Screens } { show() }
     false
 }
 
@@ -93,7 +93,7 @@ fn assemble(owner: Obj, window: Obj, view: Obj, frame: Rect) needs { NS, Win, Ba
     Win.releases(window, false)
     Win.level(window, 3)
     Win.spaces(window, 1 | (1 << 8))
-    Win.minimum(window, pair(280.0, 170.0))
+    Win.minimum(window, minimum_size())
     Win.title(window, 1)
     Win.transparent(window, true)
     let bg = Win.frame(NS.alloc(NS.lookup(c"NSVisualEffectView")), frame)
@@ -130,13 +130,10 @@ fn assemble(owner: Obj, window: Obj, view: Obj, frame: Rect) needs { NS, Win, Ba
     Win.document(scroll, view)
     NS.release(scroll)
     NS.release(bg)
-    let name = ns("Note")
-    if !Win.restore(window, name) { Win.center(window) }
-    let _ = Win.autosave(window, name)
 }
 
 pub fn main() {
-    provide { NS, Win, Disk, Keys, Text, StyleKit, Layout, Bar } {
+    provide { NS, Win, Screens, Disk, Keys, Text, StyleKit, Layout, Bar } {
         let pool = create(c"NSAutoreleasePool")
         defer NS.release(pool)
         let application = app()
@@ -146,6 +143,8 @@ pub fn main() {
         bind(controller, c"applicationShouldHandleReopen:hasVisibleWindows:", Win.reopen().raw(), c"B@:@B")
         bind(controller, c"applicationShouldTerminate:", Win.quitting().raw(), c"Q@:@")
         bind(controller, c"windowShouldClose:", Win.closing().raw(), c"B@:@")
+        bind(controller, c"windowDidMove:", Screens.placement_cb().raw(), c"v@:@")
+        bind(controller, c"windowDidResize:", Screens.placement_cb().raw(), c"v@:@")
         bind(controller, c"textDidChange:", Disk.change_callback().raw(), c"v@:@")
         bind(controller, c"textView:doCommandBySelector:", Keys.command_cb().raw(), c"B@:@:")
         bind(controller, c"bnStorage:", Text.edit_cb().raw(), c"v@:@")
@@ -167,7 +166,7 @@ pub fn main() {
         NS.register(text)
         let owner = NS.create(controller)
         defer NS.release(owner)
-        let frame = Rect { x: 0.0, y: 0.0, w: 400.0, h: 324.0 }
+        let frame = initial_frame()
         let window = Win.init(NS.alloc(floating), frame, 1 | 2 | 8 | (1 << 15), 2, false)
         let view = Win.frame(NS.alloc(text), Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h - 74.0 })
         let _ = Layout.layout(view)
