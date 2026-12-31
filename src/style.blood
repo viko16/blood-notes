@@ -6,11 +6,19 @@ extern service StyleKit {
     @objc("setAttributes:range:") fn base(storage: Obj, attrs: Obj, move r: Span)
     @objc("addAttribute:value:range:") fn add(storage: Obj, key: Obj, value: Obj, move r: Span)
     @objc("numberWithDouble:") fn decimal(cls: Obj, value: f64) -> Obj
-    @objc("setMinimumLineHeight:") fn height(p: Obj, value: f64)
+    @objc("sizeWithAttributes:") fn measure(text: Obj, attrs: Obj) -> Pair
+    @objc("stringByReplacingOccurrencesOfString:withString:") fn replace(s: Obj, old: Obj, new: Obj) -> Obj
+    @objc("substringToIndex:") fn prefix(s: Obj, length: u64) -> Obj
+    @objc("setTabStops:") fn stops(p: Obj, tabs: Obj)
+    @objc("setDefaultTabInterval:") fn interval(p: Obj, width: f64)
+    @objc("addTabStop:") fn add_stop(p: Obj, tab: Obj)
+    @objc("initWithTextAlignment:location:options:") fn tab(tab: Obj, alignment: i64, x: f64, options: Obj) -> Obj
+    fn log(value: f64) -> f64 = "log"
     @objc("setParagraphSpacing:") fn spacing(p: Obj, value: f64)
     @objc("setParagraphSpacingBefore:") fn before(p: Obj, value: f64)
     @objc("setFirstLineHeadIndent:") fn first(p: Obj, value: f64)
     @objc("setHeadIndent:") fn hanging(p: Obj, value: f64)
+    @objc("setTailIndent:") fn tail(p: Obj, value: f64)
     @objc("systemFontOfSize:weight:") fn system(cls: Obj, size: f64, weight: f64) -> Obj
     @objc("monospacedSystemFontOfSize:weight:") fn mono(cls: Obj, size: f64, weight: f64) -> Obj
     @objc("labelColor") fn ink(cls: Obj) -> Obj
@@ -28,6 +36,8 @@ extern service StyleKit {
 
 fn color() -> Obj needs { NS } { NS.lookup(c"NSColor") }
 fn font_class() -> Obj needs { NS } { NS.lookup(c"NSFont") }
+fn body_size() -> f64 { 15.0 }
+fn body_font() -> Obj needs { NS, StyleKit } { StyleKit.system(font_class(), body_size(), 0.0) }
 fn real(n: f64) -> Obj needs { NS, StyleKit } { StyleKit.decimal(NS.lookup(c"NSNumber"), n) }
 fn attributes(font: Obj, ink: Obj, paragraph: Obj) -> Obj needs { NS, StyleKit } {
     let attrs = StyleKit.dictionary(NS.lookup(c"NSMutableDictionary"))
@@ -38,14 +48,13 @@ fn attributes(font: Obj, ink: Obj, paragraph: Obj) -> Obj needs { NS, StyleKit }
 }
 fn paragraph(indent: f64, wrap: f64, after: f64) -> Obj needs { NS, StyleKit } {
     let p = NS.auto(create(c"NSMutableParagraphStyle"))
-    StyleKit.height(p, 22.0)
     StyleKit.spacing(p, after)
     StyleKit.first(p, indent)
     StyleKit.hanging(p, wrap)
     p
 }
 fn ordinary() -> Obj needs { NS, StyleKit } {
-    attributes(StyleKit.system(font_class(), 16.0, 0.0), StyleKit.ink(color()), paragraph(0.0, 0.0, 4.0))
+    attributes(body_font(), StyleKit.ink(color()), paragraph(0.0, 0.0, 0.0))
 }
 fn attribute(storage: Obj, key: str, value: Obj, a: u64, b: u64) needs { NS, StyleKit } {
     if a < b { StyleKit.add(storage, ns(key), value, span(a, b - a)) }
@@ -86,7 +95,7 @@ fn style_inline(storage: Obj, u: [u16], r: Row, size: f64) needs { NS, StyleKit,
         }
         if style == .Strike { attribute(storage, "NSStrikethrough", real(1.0), a, b) }
         if style == .Mono {
-            attribute(storage, "NSFont", StyleKit.mono(font_class(), size - 1.0, 0.0), a, b)
+            attribute(storage, "NSFont", StyleKit.mono(font_class(), size, 0.0), a, b)
             attribute(storage, "NSBackgroundColor", StyleKit.alpha(StyleKit.ink(color()), 0.08), a, b)
         }
         if style == .Link || style == .URL {
@@ -109,34 +118,93 @@ fn style_inline(storage: Obj, u: [u16], r: Row, size: f64) needs { NS, StyleKit,
     }
 }
 
-fn list_left(r: Row) -> f64 { r.level.to_f64() * 24.0 }
+fn list_slot() -> f64 { 23.0 }
+fn max_indent() -> f64 { 7.0 * list_slot() }
+fn list_left(r: Row) -> f64 { r.level.to_f64() * list_slot() }
+fn quote_step() -> f64 { 12.0 }
+fn quote_depth(u: [u16], r: Row) -> u64 {
+    let depth: u64 = 0
+    for i in r.marker..r.body {
+        if u[i] == 62 { depth += 1 }
+    }
+    depth
+}
+
+// Default tab stops absorb spaces inserted before a tab. Position each
+// prefix tab like the space used for measuring, without changing the text.
+fn marker_tabs(p: Obj, u: [u16], marker: Obj, attrs: Obj, first: f64) needs { NS, StyleKit } {
+    StyleKit.stops(p, NS.auto(create(c"NSArray")))
+    StyleKit.interval(p, 28.0)
+    let options = StyleKit.dictionary(NS.lookup(c"NSDictionary"))
+    for i in 0..u.len() {
+        if u[i] != 9 { continue }
+        let x = first + StyleKit.measure(StyleKit.prefix(marker, i + 1), attrs).x
+        if x > max_indent() { break }
+        let tab = StyleKit.tab(NS.alloc(NS.lookup(c"NSTextTab")), 0, x, options)
+        StyleKit.add_stop(p, NS.auto(tab))
+    }
+}
+
+// Keep the prefix in layout even when invisible. The same hanging indent
+// then works for editing, wrapped lines and an empty item's caret.
+fn style_prefix(storage: Obj, u: [u16], r: Row, body: Obj) needs { NS, StyleKit } {
+    let quote = r.kind == .Quote
+    let indent = if quote { quote_depth(u, r).to_f64() * quote_step() } else { list_left(r) + list_slot() }
+    let tab = false
+    for i in r.start..r.body {
+        if u[i] == 9 { tab = true; break }
+    }
+    let units = u[r.start..r.body]
+    let marker = NS.chars(NS.lookup(c"NSString"), units, units.len())
+    if tab { marker = StyleKit.replace(marker, ns("\t"), ns(" ")) }
+    let attrs = body
+    let width = StyleKit.measure(marker, attrs).x
+    // Condense only overflowing syntax, keeping wide numbers readable.
+    let expansion = 0.0
+    if width > indent {
+        expansion = std.num.max(-0.4, StyleKit.log(indent / width))
+        attrs = ordinary()
+        StyleKit.put(attrs, real(expansion), ns("NSExpansion"))
+        width = StyleKit.measure(marker, attrs).x
+        indent = std.num.max(indent, width)
+    }
+    // Bound deeply indented pasted text to the editor's seven list slots.
+    let wrap = std.num.min(indent, max_indent())
+    let first = std.num.max(0.0, wrap - width)
+    let p = paragraph(first, wrap, if quote { 0.0 } else { 8.0 })
+    if tab { marker_tabs(p, units, marker, attrs, first) }
+    let ink = if quote { StyleKit.muted(color()) } else { StyleKit.ink(color()) }
+    StyleKit.base(storage, attributes(body_font(), ink, p), span(r.start, r.next - r.start))
+    if expansion != 0.0 { attribute(storage, "NSExpansion", real(expansion), r.start, r.body) }
+    let visible = r.raw || r.kind == .Ordered
+    let tone = if visible { StyleKit.muted(color()) } else { StyleKit.clear(color()) }
+    attribute(storage, "NSColor", tone, r.start, r.body)
+}
 
 fn style_row(storage: Obj, u: [u16], r: Row, body: Obj) needs { NS, StyleKit, Keys } {
     if r.next == r.start { return }
-    let size = 16.0
+    let size = body_size()
     let base = body
     let kind = r.kind
     if kind == .Heading {
-        let sizes: [f64; 6] = [28.0, 24.0, 21.0, 19.0, 17.0, 16.0]
-        size = sizes[r.level.to_u64() - 1]
-        let p = paragraph(0.0, 0.0, 6.0)
-        if r.start > 0 { StyleKit.before(p, 7.0) }
-        base = attributes(StyleKit.system(font_class(), size, 0.35), StyleKit.ink(color()), p)
-    } else if listed(kind) {
-        let wrap = list_left(r) + if kind == .Ordered { 29.0 } else { 24.0 }
-        let indent = if r.raw { 0.0 } else if kind == .Ordered { list_left(r) } else { wrap }
-        base = attributes(StyleKit.system(font_class(), size, 0.0), StyleKit.ink(color()), paragraph(indent, wrap, 5.0))
-    } else if kind == .Quote {
-        let inset = if r.raw { 0.0 } else { 15.0 }
-        base = attributes(StyleKit.system(font_class(), size, 0.0), StyleKit.muted(color()), paragraph(inset, 15.0, 4.0))
+        size = if r.level == 1 { 26.0 } else if r.level == 2 { 22.0 } else { 17.0 }
+        let weight = if r.level <= 2 { 0.4 } else { 0.3 }
+        let p = paragraph(0.0, 0.0, 4.0)
+        if r.start > 0 { StyleKit.before(p, if r.level <= 2 { 12.0 } else { 8.0 }) }
+        base = attributes(StyleKit.system(font_class(), size, weight), StyleKit.ink(color()), p)
     } else if fenced(kind) {
-        base = attributes(StyleKit.mono(font_class(), 15.0, 0.0), StyleKit.ink(color()), paragraph(12.0, 12.0, 0.0))
+        let p = paragraph(10.0, 10.0, 0.0)
+        StyleKit.tail(p, -10.0)
+        base = attributes(StyleKit.mono(font_class(), body_size() - 1.0, 0.0), StyleKit.ink(color()), p)
     }
-    StyleKit.base(storage, base, span(r.start, r.next - r.start))
-    if kind == .Ordered && !r.raw {
-        syntax(storage, r.start, r.marker, false)
-        attribute(storage, "NSColor", StyleKit.muted(color()), r.marker, r.body)
-    } else { syntax(storage, r.start, r.body, r.raw) }
+    if listed(kind) || kind == .Quote {
+        style_prefix(storage, u, r, body)
+    } else {
+        StyleKit.base(storage, base, span(r.start, r.next - r.start))
+        if !r.raw && r.body == r.stop {
+            attribute(storage, "NSColor", StyleKit.clear(color()), r.start, r.body)
+        } else { syntax(storage, r.start, r.body, r.raw) }
+    }
     if kind == .Task && u[r.marker + 3] != 32 {
         attribute(storage, "NSColor", StyleKit.muted(color()), r.body, r.stop)
         attribute(storage, "NSStrikethrough", real(1.0), r.body, r.stop)

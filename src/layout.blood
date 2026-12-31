@@ -9,7 +9,8 @@ extern service Layout {
     @objc("textContainerOrigin") fn origin(view: Obj) -> Pair
     @objc("containerSize") fn size(container: Obj) -> Pair
     @objc("glyphIndexForCharacterAtIndex:") fn glyph(manager: Obj, offset: u64) -> u64
-    @objc("lineFragmentRectForGlyphAtIndex:effectiveRange:")
+    // Exclude paragraph spacing from marker placement and hit testing.
+    @objc("lineFragmentUsedRectForGlyphAtIndex:effectiveRange:")
     fn fragment(manager: Obj, glyph: u64, effective: u64) -> Rect
     @objc("glyphRangeForBoundingRect:inTextContainer:")
     fn glyphs(manager: Obj, move bounds: Rect, container: Obj) -> Span
@@ -50,7 +51,8 @@ fn fragment(view: Obj, offset: u64) -> Rect needs { Layout } {
 }
 
 fn checkbox(r: Row, first: Rect) -> Rect {
-    Rect { x: first.x + list_left(r) + 1.0, y: first.y + (first.h - 15.0) / 2.0, w: 15.0, h: 15.0 }
+    let side = body_size()
+    Rect { x: first.x + list_left(r) + (list_slot() - side) / 2.0, y: first.y + (first.h - side) / 2.0, w: side, h: side }
 }
 
 fn draw_box(box: Rect, checked: bool) needs { NS, Layout, StyleKit } {
@@ -92,14 +94,18 @@ fn decorate(view: Obj, doc: Document, dirty: Rect) needs { NS, Layout, Win, Styl
         if kind == .Task {
             draw_box(checkbox(r, first), doc.units[r.marker + 3] != 32)
         } else if kind == .Bullet {
-            fill_rect(StyleKit.muted(color()), first.x + list_left(r) + 5.0, mid - 2.5, 5.0, 5.0, 2.5)
+            fill_rect(StyleKit.muted(color()), first.x + list_left(r) + list_slot() / 2.0 - 2.5, mid - 2.5, 5.0, 5.0, 2.5)
         } else if kind == .Rule {
             fill_rect(StyleKit.divider(color()), first.x, mid, width, 1.0, 0.0)
         } else {
             let last = fragment(view, r.next - 1)
             let height = last.y + last.h - first.y
             if kind == .Quote {
-                fill_rect(StyleKit.divider(color()), first.x, first.y, 3.0, height, 1.5)
+                for level in 0..quote_depth(doc.units, r) {
+                    let x = level.to_f64() * quote_step()
+                    if x >= max_indent() { break }
+                    fill_rect(StyleKit.divider(color()), first.x + x, first.y, 2.0, height, 1.0)
+                }
             } else {
                 fill_rect(StyleKit.alpha(StyleKit.ink(color()), 0.055), first.x, first.y, width, height, 0.0)
             }

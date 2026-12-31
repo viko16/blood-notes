@@ -65,8 +65,7 @@ pub fn format_clicked(owner: Obj, cmd: u64, button: Obj) {
 
 fn placeholder(view: Obj) needs { NS, Bar, StyleKit, Layout } {
     if NS.length(NS.string(view)) == 0 {
-        let hint = attributes(StyleKit.system(font_class(), 15.0, 0.0), StyleKit.muted(color()), paragraph(0.0, 0.0, 0.0))
-        let origin = Layout.origin(view)
-        Bar.draw(ns("写点什么…"), pair(origin.x, origin.y - 2.0), hint)
+        let hint = attributes(body_font(), StyleKit.muted(color()), paragraph(0.0, 0.0, 0.0))
+        Bar.draw(ns("写点什么…"), Layout.origin(view), hint)
     }
 }
