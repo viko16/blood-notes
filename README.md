@@ -1,4 +1,4 @@
-# Blood Notes
+# <img src="docs/icon.png" width="40" height="40" alt=""> Blood Notes
 
 Blood Notes 是用 Blood 编写的 macOS 浮动 Markdown 笔记应用。切换应用时，笔记留在屏幕上。关掉窗口再打开，接着写同一篇。
 
